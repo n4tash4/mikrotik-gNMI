@@ -1,0 +1,4 @@
+*.tar
+rsc/secrets.local.rsc
+/gnmi-agent
+rsc/*.local.rsc
