@@ -3,12 +3,15 @@ package model
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	pb "github.com/openconfig/gnmi/proto/gnmi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/n4tash4/mikrotik-gNMI/internal/routeros"
 )
 
 type call struct {
@@ -17,22 +20,47 @@ type call struct {
 }
 
 type fakeDevice struct {
+	mu      sync.Mutex
 	data    map[string][]Row
 	patches []call
 	sets    []call
+	creates []call
+	removes []call
 	fetches map[string]int
+	fail    map[string]error
 }
 
 func (f *fakeDevice) Rows(_ context.Context, res string) ([]Row, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.fetches == nil {
 		f.fetches = map[string]int{}
 	}
 	f.fetches[res]++
+	if f.fail != nil {
+		if err, ok := f.fail[res]; ok {
+			return nil, err
+		}
+	}
 	rows, ok := f.data[res]
 	if !ok {
-		return nil, status.Errorf(codes.Unavailable, "no fixture for %s", res)
+		return nil, &routeros.HTTPError{Method: "GET", Resource: res, Status: 400, Body: `{"detail":"no such command or directory"}`}
 	}
 	return rows, nil
+}
+
+func (f *fakeDevice) Create(_ context.Context, res string, fields map[string]any) (Row, error) {
+	f.creates = append(f.creates, call{res, "", fields})
+	return Row{".id": "*NEW"}, nil
+}
+
+func (f *fakeDevice) Remove(_ context.Context, res, id string) error {
+	f.removes = append(f.removes, call{res, id, nil})
+	return nil
+}
+
+func (f *fakeDevice) writes() int {
+	return len(f.patches) + len(f.sets) + len(f.creates) + len(f.removes)
 }
 
 func (f *fakeDevice) SetSingleton(_ context.Context, res string, fields map[string]any) error {
@@ -88,15 +116,18 @@ func fixture() *fakeDevice {
 
 func path(s string) *pb.Path {
 	p := &pb.Path{}
-	for _, seg := range strings.Split(strings.Trim(s, "/"), "/") {
+	for _, seg := range splitPath(s) {
 		if seg == "" {
 			continue
 		}
 		e := &pb.PathElem{Name: seg}
 		if i := strings.Index(seg, "["); i >= 0 {
 			e.Name = seg[:i]
-			k, v, _ := strings.Cut(strings.TrimSuffix(seg[i+1:], "]"), "=")
-			e.Key = map[string]string{k: v}
+			e.Key = map[string]string{}
+			for _, kv := range strings.Split(strings.Trim(seg[i:], "[]"), "][") {
+				k, v, _ := strings.Cut(kv, "=")
+				e.Key[k] = v
+			}
 		}
 		p.Elem = append(p.Elem, e)
 	}
@@ -301,7 +332,7 @@ func TestGetErrors(t *testing.T) {
 	if code(err) != codes.NotFound {
 		t.Errorf("wrong key name: %v", err)
 	}
-	_, err = m.Get(context.Background(), &fakeDevice{data: map[string][]Row{}}, []*pb.Path{path("/system/state/hostname")}, pb.GetRequest_ALL)
+	_, err = m.Get(context.Background(), &fakeDevice{data: map[string][]Row{}, fail: map[string]error{"system/identity": status.Error(codes.Unavailable, "down")}}, []*pb.Path{path("/system/state/hostname")}, pb.GetRequest_ALL)
 	if code(err) != codes.Unavailable {
 		t.Errorf("a device error should pass through: %v", err)
 	}
@@ -317,7 +348,7 @@ func uval(n uint64) *pb.TypedValue {
 
 func TestSetCombinesWritesToOneRecord(t *testing.T) {
 	dev := fixture()
-	err := New().Set(context.Background(), dev, []SetOp{
+	err := New().Set(context.Background(), dev, nil, []SetOp{
 		{path("/interfaces/interface[name=ether1]/config/description"), sval("uplink")},
 		{path("/interfaces/interface[name=ether1]/config/enabled"), bval(false)},
 		{path("/interfaces/interface[name=ether1]/config/mtu"), uval(9000)},
@@ -360,11 +391,11 @@ func TestSetChangesNothingWhenAnyOperationIsInvalid(t *testing.T) {
 	}
 	for name, c := range cases {
 		dev := fixture()
-		err := New().Set(context.Background(), dev, []SetOp{good, c.op})
+		err := New().Set(context.Background(), dev, nil, []SetOp{good, c.op})
 		if code(err) != c.want {
 			t.Errorf("%s: code %v (%v), want %v", name, code(err), err, c.want)
 		}
-		if len(dev.patches)+len(dev.sets) != 0 {
+		if dev.writes() != 0 {
 			t.Errorf("%s: changed the device even though the Set was refused", name)
 		}
 	}
@@ -432,4 +463,25 @@ func TestParseUptime(t *testing.T) {
 	if _, err := parseUptime("soon"); err == nil {
 		t.Fatal("expected an error")
 	}
+}
+
+// splitPath splits on "/" outside brackets, so keys may hold prefixes.
+func splitPath(s string) []string {
+	var out []string
+	depth, start := 0, 0
+	s = strings.Trim(s, "/")
+	for i, c := range s {
+		switch c {
+		case '[':
+			depth++
+		case ']':
+			depth--
+		case '/':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(out, s[start:])
 }

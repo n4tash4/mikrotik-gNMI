@@ -320,7 +320,7 @@ func TestPathErrorsAndRefusedSetLeavesDeviceAlone(t *testing.T) {
 	}})
 	wantCode(t, err, codes.InvalidArgument)
 	_, err = e.client.Set(ctx, &pb.SetRequest{Prefix: host("switch1"), Delete: []*pb.Path{hostname()}})
-	wantCode(t, err, codes.Unimplemented)
+	wantCode(t, err, codes.InvalidArgument)
 	if len(e.dev.writes) != 0 {
 		t.Fatalf("a refused Set wrote to the device: %v", e.dev.writes)
 	}

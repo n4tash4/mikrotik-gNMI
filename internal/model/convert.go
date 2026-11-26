@@ -4,24 +4,41 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	pb "github.com/openconfig/gnmi/proto/gnmi"
 )
 
 // TypedValue encodes the update for the requested encoding. JSON_IETF follows
-// RFC 7951: 64-bit integers are strings and an identityref carries its module.
+// RFC 7951: 64-bit integers and decimal64 are strings, and an identityref
+// carries its module. PROTO uses double_val for decimal64 and ieeefloat32.
 func (u Update) TypedValue(enc pb.Encoding) (*pb.TypedValue, error) {
+	val, module := u.Val, u.Identity
+	if id, ok := val.(Identity); ok {
+		val, module = id.Name, id.Module
+	}
 	switch enc {
 	case pb.Encoding_JSON, pb.Encoding_JSON_IETF:
-		var v any = u.Val
+		v := val
 		if enc == pb.Encoding_JSON_IETF {
-			if n, ok := u.Val.(uint64); ok && u.Kind == Uint64 {
-				v = strconv.FormatUint(n, 10)
-			}
-			if s, ok := u.Val.(string); ok && u.Identity != "" {
-				v = u.Identity + ":" + s
+			switch n := val.(type) {
+			case uint64:
+				if u.Kind == Uint64 {
+					v = strconv.FormatUint(n, 10)
+				}
+			case int64:
+				v = strconv.FormatInt(n, 10)
+			case float64:
+				if u.Kind == Decimal {
+					v = strconv.FormatFloat(n, 'f', -1, 64)
+				}
+			case string:
+				if module != "" {
+					v = module + ":" + n
+				}
 			}
 		}
 		b, err := json.Marshal(v)
@@ -33,19 +50,32 @@ func (u Update) TypedValue(enc pb.Encoding) (*pb.TypedValue, error) {
 		}
 		return &pb.TypedValue{Value: &pb.TypedValue_JsonIetfVal{JsonIetfVal: b}}, nil
 	}
-	switch v := u.Val.(type) {
+	switch v := val.(type) {
 	case string:
 		return &pb.TypedValue{Value: &pb.TypedValue_StringVal{StringVal: v}}, nil
 	case bool:
 		return &pb.TypedValue{Value: &pb.TypedValue_BoolVal{BoolVal: v}}, nil
 	case uint64:
 		return &pb.TypedValue{Value: &pb.TypedValue_UintVal{UintVal: v}}, nil
+	case int64:
+		return &pb.TypedValue{Value: &pb.TypedValue_IntVal{IntVal: v}}, nil
+	case float64:
+		return &pb.TypedValue{Value: &pb.TypedValue_DoubleVal{DoubleVal: v}}, nil
+	case []string:
+		ll := &pb.ScalarArray{}
+		for _, e := range v {
+			ll.Element = append(ll.Element, &pb.TypedValue{Value: &pb.TypedValue_StringVal{StringVal: e}})
+		}
+		return &pb.TypedValue{Value: &pb.TypedValue_LeaflistVal{LeaflistVal: ll}}, nil
 	}
-	return nil, fmt.Errorf("unsupported value %T", u.Val)
+	return nil, fmt.Errorf("unsupported value %T", val)
 }
 
 // decode reads a client's value as the leaf's kind.
 func decode(k Kind, tv *pb.TypedValue) (any, error) {
+	if k == LeafList {
+		return decodeList(tv)
+	}
 	switch v := tv.GetValue().(type) {
 	case *pb.TypedValue_StringVal:
 		return fromString(k, v.StringVal)
@@ -66,6 +96,40 @@ func decode(k Kind, tv *pb.TypedValue) (any, error) {
 		return fromJSON(k, v.JsonIetfVal)
 	}
 	return nil, fmt.Errorf("unsupported value type %T for this leaf", tv.GetValue())
+}
+
+// decodeList accepts a leaflist_val of strings, a JSON array of strings, or a
+// single string for a one-element list.
+func decodeList(tv *pb.TypedValue) (any, error) {
+	switch v := tv.GetValue().(type) {
+	case *pb.TypedValue_LeaflistVal:
+		var out []string
+		for _, e := range v.LeaflistVal.GetElement() {
+			s, ok := e.GetValue().(*pb.TypedValue_StringVal)
+			if !ok {
+				return nil, fmt.Errorf("leaf-list elements must be strings")
+			}
+			out = append(out, s.StringVal)
+		}
+		return out, nil
+	case *pb.TypedValue_StringVal:
+		return []string{v.StringVal}, nil
+	case *pb.TypedValue_JsonVal, *pb.TypedValue_JsonIetfVal:
+		b := tv.GetJsonVal()
+		if b == nil {
+			b = tv.GetJsonIetfVal()
+		}
+		var list []string
+		if err := json.Unmarshal(b, &list); err == nil {
+			return list, nil
+		}
+		var one string
+		if err := json.Unmarshal(b, &one); err == nil {
+			return []string{one}, nil
+		}
+		return nil, fmt.Errorf("value must be a JSON array of strings")
+	}
+	return nil, fmt.Errorf("unsupported value type %T for a leaf-list", tv.GetValue())
 }
 
 func fromJSON(k Kind, b []byte) (any, error) {
@@ -196,4 +260,49 @@ func yesNo(b bool) string {
 		return "yes"
 	}
 	return "no"
+}
+
+// decimalField reads a decimal number such as "49" or "28.3".
+func decimalField(field string) func(Row) (any, bool) {
+	return func(r Row) (any, bool) {
+		s, ok := r[field].(string)
+		if !ok {
+			return nil, false
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		return f, err == nil
+	}
+}
+
+func optCounter(field string) func(Row) (any, bool) { return uintField(field) }
+
+var durPart = regexp.MustCompile(`(\d+)(ms|us|ns|w|d|h|m|s)`)
+
+// parseDuration reads a RouterOS duration such as "1w3d15h12m29s" or "1ms230us".
+func parseDuration(s string) (time.Duration, error) {
+	parts := durPart.FindAllStringSubmatch(s, -1)
+	if len(parts) == 0 {
+		return 0, fmt.Errorf("cannot read duration %q", s)
+	}
+	unit := map[string]time.Duration{"w": 7 * 24 * time.Hour, "d": 24 * time.Hour, "h": time.Hour, "m": time.Minute,
+		"s": time.Second, "ms": time.Millisecond, "us": time.Microsecond, "ns": time.Nanosecond}
+	var d time.Duration
+	for _, p := range parts {
+		n, _ := strconv.Atoi(p[1])
+		d += time.Duration(n) * unit[p[2]]
+	}
+	return d, nil
+}
+
+// ParseDuration is parseDuration for other packages.
+func ParseDuration(s string) (time.Duration, error) { return parseDuration(s) }
+
+func splitComma(s string) []string {
+	var out []string
+	for _, v := range strings.Split(s, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }

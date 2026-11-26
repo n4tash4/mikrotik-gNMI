@@ -62,7 +62,6 @@ func (f *Fleet) init() {
 		}
 	}
 	f.hc = &http.Client{
-		Timeout: 10 * time.Second,
 		// Never follow a redirect: it could leave the allow list.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: &http.Transport{
@@ -167,7 +166,70 @@ func (c *Client) PatchItem(ctx context.Context, resource, id string, fields map[
 	return c.do(ctx, http.MethodPatch, strings.TrimRight(resource, "/")+"/"+id, fields, nil)
 }
 
+// Create adds a record to a list resource (REST PUT) and returns it with its .id.
+func (c *Client) Create(ctx context.Context, resource string, fields map[string]any) (Row, error) {
+	var out Row
+	if err := c.do(ctx, http.MethodPut, strings.TrimRight(resource, "/"), fields, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// Remove deletes one record of a list resource (REST DELETE).
+func (c *Client) Remove(ctx context.Context, resource, id string) error {
+	if !recordID.MatchString(id) {
+		return fmt.Errorf("routeros: %q is not a record id", id)
+	}
+	return c.do(ctx, http.MethodDelete, strings.TrimRight(resource, "/")+"/"+id, nil, nil)
+}
+
+// Command runs a console command through REST POST, for example "ping" or
+// "tool/traceroute", and returns the rows it printed.
+func (c *Client) Command(ctx context.Context, command string, args map[string]any) ([]Row, error) {
+	var raw any
+	if args == nil {
+		args = map[string]any{}
+	}
+	if err := c.do(ctx, http.MethodPost, command, args, &raw); err != nil {
+		return nil, err
+	}
+	switch v := raw.(type) {
+	case []any:
+		rows := make([]Row, 0, len(v))
+		for _, e := range v {
+			if r, ok := e.(map[string]any); ok {
+				rows = append(rows, r)
+			}
+		}
+		return rows, nil
+	case map[string]any:
+		return []Row{v}, nil
+	case nil:
+		return nil, nil
+	}
+	return nil, fmt.Errorf("routeros POST %s: unexpected JSON %T", command, raw)
+}
+
+// IsMissing reports whether err means the device has no such resource, for
+// example a package that is not installed.
+func IsMissing(err error) bool {
+	var he *HTTPError
+	if !errors.As(err, &he) {
+		return false
+	}
+	return he.Status == http.StatusNotFound ||
+		(he.Status == http.StatusBadRequest && strings.Contains(he.Body, "no such command"))
+}
+
+// DefaultTimeout bounds a REST call whose context has no deadline.
+const DefaultTimeout = 10 * time.Second
+
 func (c *Client) do(ctx context.Context, method, resource string, body, out any) error {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
+		defer cancel()
+	}
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -193,7 +255,7 @@ func (c *Client) do(ctx context.Context, method, resource string, body, out any)
 	if resp.StatusCode/100 != 2 {
 		return &HTTPError{method, resource, resp.StatusCode, strings.TrimSpace(string(data))}
 	}
-	if out != nil {
+	if out != nil && len(bytes.TrimSpace(data)) > 0 {
 		return json.Unmarshal(data, out)
 	}
 	return nil

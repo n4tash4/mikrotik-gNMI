@@ -17,10 +17,12 @@ import (
 	"time"
 
 	pb "github.com/openconfig/gnmi/proto/gnmi"
+	"github.com/openconfig/gnoi/system"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
 	"github.com/n4tash4/mikrotik-gNMI/internal/gnmisrv"
+	"github.com/n4tash4/mikrotik-gNMI/internal/gnoisrv"
 	"github.com/n4tash4/mikrotik-gNMI/internal/routeros"
 	"github.com/n4tash4/mikrotik-gNMI/internal/tlsreload"
 )
@@ -85,6 +87,16 @@ func main() {
 		MinVersion:     tls.VersionTLS12,
 	})))
 	pb.RegisterGNMIServer(gs, gnmisrv.New(fleet))
+	system.RegisterSystemServer(gs, &gnoisrv.Server{
+		Dial: func(target, user, pass string) (gnoisrv.Device, error) {
+			c, err := fleet.Client(target, user, pass)
+			if err != nil {
+				return nil, err
+			}
+			return c, nil
+		},
+		ErrStatus: gnmisrv.ErrorStatus,
+	})
 
 	lis, err := net.Listen("tcp", listen)
 	if err != nil {

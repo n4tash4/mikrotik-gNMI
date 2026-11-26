@@ -6,41 +6,94 @@ It covers the parts of OpenConfig that map directly onto RouterOS. Anything that
 
 ## What it exposes
 
-| OpenConfig path | RouterOS REST | Writable leaves |
-|---|---|---|
-| `/system/config`, `/system/state` (hostname, software-version, boot-time, current-datetime) | `system/identity`, `system/resource`, `system/clock` | `hostname` |
-| `/system/clock` (timezone-name) | `system/clock` | `timezone-name` |
-| `/system/memory/state/physical`, `/system/cpus/cpu[index=ALL]/state/total/instant` | `system/resource` | |
-| `/system/ntp` (enabled, servers) | `system/ntp/client` | `enabled` |
-| `/system/dns/servers` | `ip/dns` (static and dynamic servers) | |
-| `/system/aaa/authentication/users/user` (username, role) | `user` (role is the RouterOS group) | |
-| `/components/component[name=chassis]` (description, mfg-name, part-no, serial-no, software-version) | `system/resource`, `system/routerboard` | |
-| `/interfaces/interface` (name, type, description, enabled, mtu, admin-status, oper-status, counters) | `interface` | `description`, `enabled`, `mtu` |
-| `/interfaces/interface/ethernet/state/mac-address` | `interface`, ethernet only | |
-| `.../subinterfaces/subinterface[index=0]/ipv4/addresses`, `ipv6/addresses` | `ip/address`, `ipv6/address` | |
-| `.../subinterfaces/subinterface[index=0]/ipv4/neighbors`, `ipv6/neighbors` | `ip/arp`, `ipv6/neighbor` | |
+Read-only unless the last column says otherwise.
 
-Supported RPCs:
+| OpenConfig path | RouterOS REST | Writable |
+|---|---|---|
+| `/system/state` (hostname, software-version, boot-time, up-time, current-datetime) | `system/identity`, `system/resource`, `system/clock` | `config/hostname` |
+| `/system/clock` (timezone-name) | `system/clock` | `config/timezone-name` |
+| `/system/memory/state` (physical, used, free) | `system/resource` | |
+| `/system/cpus/cpu[index]` (`ALL` and one entry per core: total, hardware-interrupt) | `system/resource`, `system/resource/cpu` | |
+| `/system/mount-points/mount-point[name]` (flash and mounted disks: size, available, utilized, read-only) | `system/resource`, `disk` | |
+| `/system/ntp` (enabled, servers, stratum and offset of the synchronised server) | `system/ntp/client` | `config/enabled` |
+| `/system/dns/servers` | `ip/dns` | |
+| `/system/dns/host-entries/host-entry[hostname]` (ipv4-address, ipv6-address, alias) | `ip/dns/static` | yes, including create and delete |
+| `/system/logging/remote-servers/remote-server[host]` (host, remote-port, source-address) | `system/logging/action`, `system/logging` | |
+| `/system/aaa/authentication/users/user` (username, role) | `user` | |
+| `/components/component[name=chassis]` (description, model-name, mfg-name, part-no, serial-no, firmware-version, software-version) | `system/resource`, `system/routerboard` | |
+| `/components/component[name]` for sensors, fans and power supplies | `system/health` | |
+| `/interfaces/interface` (name, type, description, enabled, mtu, admin-status, oper-status, counters) | `interface`, `interface/ethernet` | `description`, `enabled`, `mtu` |
+| `.../ethernet` (mac-address, auto-negotiate, port-speed, duplex-mode, error counters, aggregate-id) | `interface/ethernet`, `interface/bonding` | |
+| `.../aggregation` (lag-type, min-links, member) | `interface/bonding` | |
+| `.../routed-vlan/state/vlan` | `interface/vlan` | |
+| `.../subinterfaces/subinterface[index=0]/ipv4`, `ipv6` (addresses, neighbors) | `ip/address`, `ipv6/address`, `ip/arp`, `ipv6/neighbor` | |
+| `/lldp/interfaces/interface[name]/neighbors/neighbor[id]` | `ip/neighbor` | |
+| `/network-instances/network-instance[name]` (type, description, interfaces) | `ip/vrf` | |
+| `.../protocols/protocol[identifier=STATIC][name=STATIC]/static-routes` | `ip/route`, `ipv6/route` | |
+| `.../protocols/protocol[identifier=BGP][name=BGP]/bgp` (global as and router-id, neighbour state) | `routing/bgp/connection`, `routing/bgp/session` | |
+| `.../afts` (ipv4-unicast, ipv6-unicast, next-hop-groups, next-hops) | `ip/route`, `ipv6/route` | |
+
+A resource the device does not have, such as a package that is not installed, reads as empty. A root Get still answers.
+
+## RPCs
+
+### gNMI
 
 - **Capabilities**, which needs no credentials.
-- **Get**, with any path in the table, a parent container, or `/` for everything. List keys filter (`interface[name=ether1]`), and a missing key or `*` selects every entry. `type` CONFIG or STATE limits the result to `config` or `state` leaves.
-- **Set**, with update and replace on the writable leaves. Every operation is checked before anything is written, and writes to the same RouterOS record go out as one call. RouterOS has no transaction across calls, so a failure while writing is not rolled back. Delete returns `Unimplemented`.
+- **Get**, with any path in the table, a parent container, or `/` for everything. List keys filter (`interface[name=ether1]`), and a missing key or `*` selects every entry. `type` CONFIG or STATE limits the result to `config` or `state` leaves. The agent fetches the REST resources a Get needs in parallel, six at a time.
+- **Set**. The agent checks every operation in the request before it writes anything, then applies the deletes, then the replaces and updates, in request order. Writes to the same RouterOS record go out as one call. RouterOS has no transaction across calls, so a failure while writing is not rolled back.
+  - **Replace is handled as update.** Leaves the request leaves out are not removed or reset. A replace of a DNS leaf-list does replace the list, because that is the leaf's value.
+  - **Delete** works on a whole DNS host entry and on its `ipv4-address`, `ipv6-address` and `alias` leaf-lists. Deleting something that does not exist succeeds and changes nothing, as gNMI requires. Any other delete is refused with `InvalidArgument`.
+  - Wildcards are not allowed in a Set path, and every list key is required.
 - **Subscribe**, in ONCE, POLL and STREAM mode. STREAM supports SAMPLE (and TARGET_DEFINED, which samples). ON_CHANGE is refused, because the REST API cannot push changes. Each sample is a set of REST calls, so `sample_interval` must be at least 5 seconds. The default is 10 seconds.
 
-Encodings: JSON_IETF, JSON and PROTO. JSON_IETF follows RFC 7951: 64-bit counters are strings, and identities carry their module (`"iana-if-type:ethernetCsmacd"`).
+Encodings: JSON_IETF, JSON and PROTO. JSON_IETF follows RFC 7951: 64-bit integers and decimal64 values are strings, and identities carry their module (`"iana-if-type:ethernetCsmacd"`). PROTO sends decimal64 and ieeefloat32 values as `double_val` and leaf-lists as `leaflist_val`.
+
+To set a leaf-list with gnmic, use `--update 'path:::json:::["a","b"]'`. gnmic's `--update-value` flag splits its argument on commas and drops the brackets.
+
+### gNOI System
+
+gNOI requests carry no target, so the device goes in the gRPC metadata key `target`, next to `username` and `password`. The same domain, allow list and credential rules apply as for gNMI. gnoic cannot set extra metadata; [grpcurl](https://github.com/fullstorydev/grpcurl) can:
+
+```sh
+grpcurl -import-path <dir with github.com/openconfig/gnoi> -proto github.com/openconfig/gnoi/system/system.proto \
+    -H 'username: alice' -H 'password: <password>' -H 'target: switch1' \
+    -d '{"destination":"192.0.2.1","count":3}' gnmi.example.com:9339 gnoi.system.System/Ping
+```
+
+| RPC | RouterOS | Notes |
+|---|---|---|
+| Ping | `/ping` | Needs the `test` policy. RouterOS answers when every packet is done, so the replies arrive together, followed by the summary. Default 5 packets, at most 100. Continuous ping (`count -1`) and intervals under 10 ms are refused. `size` excludes headers, as in gNOI; the agent adds 28 (IPv4) or 48 (IPv6) for RouterOS. `wait` is ignored. |
+| Traceroute | `/tool/traceroute` | Needs the `test` policy. One probe per hop, ICMP or UDP. Hops that do not answer have state `NONE`. TCP probes, `initial_ttl` above 1 and `do_not_fragment` are refused. |
+| Time | `/system/clock` | The device's clock. |
+| Reboot | `/system/reboot` | Needs the `reboot` policy. Only an immediate `COLD` reboot of the whole device. A delay, another method, or a subcomponent is refused. If the device drops the connection before it answers, the agent returns `Unknown`, because it cannot tell whether the reboot started. |
+
+Every other System RPC returns `Unimplemented`.
 
 ### How values are mapped
 
 - RouterOS has no subinterfaces in the OpenConfig sense. Every address and neighbour is reported on `subinterface[index=0]` of the interface it is configured on, including VLAN interfaces.
-- `type` maps the RouterOS interface type to an `iana-if-type` identity (`ether` is `ethernetCsmacd`, `vlan` is `l2vlan`, `wifi` is `ieee80211`). Unknown types are `other`.
+- `type` maps the RouterOS interface type to an `iana-if-type` identity (`ether` is `ethernetCsmacd`, `vlan` is `l2vlan`, `wifi` is `ieee80211`, `bonding` is `ieee8023adLag`). Unknown types are `other`.
 - `oper-status` is `UP` when the interface is running and not disabled. `admin-status` follows `disabled`.
 - `config/mtu` is the configured MTU. `state/mtu` is `actual-mtu`.
-- RouterOS leaves a counter out of the REST reply when it is zero. Those counters read as 0.
-- `boot-time` is the agent's clock minus the device's uptime, rounded to a second.
-- `/system/cpus/cpu[index=ALL]` is the average load. RouterOS REST does not report per-core load.
-- An address learned dynamically appears under `config` as well as `state`, because RouterOS lists both kinds in one table.
+- The counters in `interface` leave out a counter that is zero, and those read as 0. The counters in `interface/ethernet` depend on the switch chip, so an ethernet counter appears only when the port reports it. `in-unicast-pkts` is `rx-unicast` where the chip has it, otherwise received packets minus broadcast and multicast.
+- `ethernet` `port-speed` and `duplex-mode` are the configured values, which RouterOS has only when auto-negotiation is off. With auto-negotiation on, only `auto-negotiate` is reported. Negotiated speed is not reported.
+- A VLAN interface reports its VLAN ID in `routed-vlan`. Its parent interface has no OpenConfig leaf and is left out.
+- `aggregation` `lag-type` is `LACP` for `802.3ad` and `STATIC` for every other bonding mode. Each member port reports its bond in `ethernet/state/aggregate-id`.
+- `boot-time` and BGP `last-established` are the agent's clock minus the device's uptime, rounded to a second.
+- Mount point sizes are in megabytes of 10^6 bytes, as `openconfig-system` defines them.
+- NTP `stratum` and `offset` appear only on the server the clock is synchronised to. RouterOS reports the offset in milliseconds; OpenConfig wants nanoseconds.
+- Remote logging servers are the `remote` actions that at least one enabled logging rule uses.
+- Health sensors become components. A `*-temperature` sensor is a `SENSOR` with `temperature/instant`. `fanN-speed` is a `FAN` with `fan/state/speed`. `psuN-state` is a `POWER_SUPPLY` whose `oper-status` is `ACTIVE` when RouterOS says `ok` and `INACTIVE` otherwise. `psuN-voltage` and `psuN-current` become that supply's `output-voltage` and `output-current`, and a board `voltage` sensor becomes `input-voltage` of a `POWER_SUPPLY` named `power-input`. None of the tested devices report these voltages, so those three mappings are untested. PoE readings and `fan-state` have no OpenConfig leaf.
+- `/lldp` lists every neighbour in `ip/neighbor`, whether MNDP, LLDP or CDP found it. OpenConfig has only an LLDP model. The neighbour `id` is its MAC address. `system-description` is the neighbour's own description, or its platform, board and version.
+- The RouterOS VRF `main` is the network instance `default`. Other VRFs are `L3VRF` instances.
+- Protocols are named `protocol[identifier=STATIC][name=STATIC]` and `protocol[identifier=BGP][name=BGP]`, and appear only where they are used.
+- A static route's next-hop `index` is its RouterOS id. A blackhole route has next hop `DROP`, and a route through an interface has `LOCAL_LINK` with the interface in `interface-ref`. `preference` is the RouterOS distance.
+- BGP neighbours come from sessions, joined to their connection for description and VRF. A connection with one remote address and no session is `IDLE`. A connection with a remote address range is a listener, not a neighbour. `prefixes/received` is RouterOS `prefix-count`, reported under `IPV4_UNICAST` for every address family.
+- The forwarding table (`afts`) is simplified. Each active route has a next-hop group whose id is the route's RouterOS id, with one next hop per gateway. Inactive routes are left out. `origin-protocol` is set for BGP, static, connected, OSPF and RIP routes, and left out for others such as DHCP.
+- Static DNS: a host entry collects the enabled A and AAAA records of a name, and CNAME records pointing at it as aliases. Setting a leaf-list makes the records match it: missing records are added, extra ones removed. Disabled records, dynamic records, regexp records and other types are not read or changed.
 
-To expose another leaf, add it in `internal/model`. Each leaf names its REST resource, how its list keys come from a record, how its value is read, and, for a writable leaf, which RouterOS fields a new value sets.
+To expose another leaf, add it in `internal/model`. Each leaf names its table, how its list keys come from a row, how its value is read, and for a writable leaf how a new value turns into RouterOS changes.
 
 ## How a request is handled
 
@@ -68,7 +121,7 @@ Capabilities needs no credentials, because it does not contact a device.
 
 Each device needs `www-ssl` enabled with a certificate that names the device, and a user for each person who calls the agent.
 
-- The user's group needs the `read`, `rest-api` and **`api`** policies, plus `write` to use Set. A REST login also opens an internal API session. Without `api` the device answers `500 not allowed (9)`. A session that already exists keeps working for the inactivity timeout, so a missing `api` policy can look intermittent.
+- The user's group needs the `read`, `rest-api` and **`api`** policies, plus `write` to use Set, `test` for gNOI Ping and Traceroute, and `reboot` for gNOI Reboot. A REST login also opens an internal API session. Without `api` the device answers `500 not allowed (9)`. A session that already exists keeps working for the inactivity timeout, so a missing `api` policy can look intermittent.
 - `api` also lets that user log in to the binary API on port 8728. Restrict the user with `address=`, and restrict the `api` service with its own `address` list.
 - A singleton resource such as `system/identity` cannot be changed with `PATCH`, which needs an item id and returns `400 missing or invalid resource identifier`. The client calls `POST system/identity/set` instead.
 - RouterOS reports a missing policy as HTTP 500, not 403.
@@ -115,6 +168,7 @@ RouterOS exports a private key only when you give a passphrase, and then encrypt
 | `cmd/gnmi-agent` | `main`: reads env, loads the TLS key pair, starts the server. |
 | `internal/gnmisrv` | gNMI service, Subscribe, credential pass-through, error mapping. |
 | `internal/model` | The OpenConfig to RouterOS mapping, path matching, value conversion and Set planning. |
+| `internal/gnoisrv` | gNOI System: Ping, Traceroute, Time and Reboot. |
 | `internal/routeros` | Target resolution, allow list, and the REST client. |
 | `internal/tlsreload` | Serves the newest certificate pair and reloads it without a restart. |
 | `rsc/` | Example RouterOS deploy script. |

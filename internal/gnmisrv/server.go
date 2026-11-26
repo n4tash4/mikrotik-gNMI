@@ -50,6 +50,9 @@ func (s *Server) Capabilities(context.Context, *pb.CapabilityRequest) (*pb.Capab
 }
 
 // client builds the device client from the request's target and credentials.
+// Fleet returns the devices the server answers for.
+func (s *Server) Fleet() *routeros.Fleet { return s.fleet }
+
 func (s *Server) client(ctx context.Context, prefix *pb.Path) (*routeros.Client, error) {
 	md, _ := metadata.FromIncomingContext(ctx)
 	user, pass := first(md, "username"), first(md, "password")
@@ -110,18 +113,22 @@ func (s *Server) notification(ctx context.Context, ros *routeros.Client, prefix 
 	return n, nil
 }
 
-// Set validates every operation before it changes anything. RouterOS has no
-// transaction across REST calls, so a failure while applying is not rolled back.
+// Set validates every operation before it changes anything. Deletes run
+// first, then replaces, then updates. A replace is handled as an update: leaves
+// the request leaves out are not removed. RouterOS has no transaction across
+// REST calls, so a failure while applying is not rolled back.
 func (s *Server) Set(ctx context.Context, req *pb.SetRequest) (*pb.SetResponse, error) {
-	if len(req.GetDelete()) > 0 {
-		return nil, status.Error(codes.Unimplemented, "delete is not supported")
-	}
 	ros, err := s.client(ctx, req.GetPrefix())
 	if err != nil {
 		return nil, err
 	}
 	var ops []model.SetOp
+	var deletes []*pb.Path
 	resp := &pb.SetResponse{Prefix: req.GetPrefix(), Timestamp: time.Now().UnixNano()}
+	for _, d := range req.GetDelete() {
+		deletes = append(deletes, fullPath(req.GetPrefix(), d))
+		resp.Response = append(resp.Response, &pb.UpdateResult{Path: d, Op: pb.UpdateResult_DELETE})
+	}
 	add := func(us []*pb.Update, kind pb.UpdateResult_Operation) {
 		for _, u := range us {
 			ops = append(ops, model.SetOp{Path: fullPath(req.GetPrefix(), u.GetPath()), Val: u.GetVal()})
@@ -130,7 +137,7 @@ func (s *Server) Set(ctx context.Context, req *pb.SetRequest) (*pb.SetResponse, 
 	}
 	add(req.GetReplace(), pb.UpdateResult_REPLACE)
 	add(req.GetUpdate(), pb.UpdateResult_UPDATE)
-	if err := s.model.Set(ctx, ros, ops); err != nil {
+	if err := s.model.Set(ctx, ros, deletes, ops); err != nil {
 		return nil, toStatus(err)
 	}
 	return resp, nil
@@ -144,6 +151,9 @@ func toStatus(err error) error {
 	return rosStatus(err)
 }
 
+// ErrorStatus maps a device or network error to a gRPC status.
+func ErrorStatus(err error) error { return rosStatus(err) }
+
 // rosStatus maps a device or network error to a gRPC status.
 func rosStatus(err error) error {
 	var he *routeros.HTTPError
@@ -155,6 +165,11 @@ func rosStatus(err error) error {
 			return status.Error(codes.Unauthenticated, "the device rejected the credentials")
 		case http.StatusForbidden:
 			return status.Error(codes.PermissionDenied, he.Error())
+		case http.StatusBadRequest:
+			// The device refused a value, for example an address it cannot parse.
+			return status.Error(codes.InvalidArgument, he.Error())
+		case http.StatusNotFound:
+			return status.Error(codes.NotFound, he.Error())
 		case http.StatusInternalServerError:
 			// RouterOS reports a missing policy as 500, not 403: "not allowed (9)"
 			// at login (no api policy) and "not enough permissions (9)" for a write.

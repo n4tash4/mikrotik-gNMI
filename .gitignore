@@ -1,3 +1,4 @@
 *.tar
 rsc/*.local.rsc
 /gnmi-agent
+*.swp

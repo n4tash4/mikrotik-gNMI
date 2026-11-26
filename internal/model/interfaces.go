@@ -12,7 +12,31 @@ var (
 	tAddr6 = &Table{Resource: "ipv6/address"}
 	tARP   = &Table{Resource: "ip/arp"}
 	tND    = &Table{Resource: "ipv6/neighbor"}
+	tBond  = &Table{Resource: "interface/bonding"}
+	tSlave = &Table{Resource: "interface/bonding", Expand: bondMembers}
+	tVLAN  = &Table{Resource: "interface/vlan"}
 )
+
+// bondMembers gives one row per member port of a bond.
+func bondMembers(r Row) []Row {
+	s, _ := r["slaves"].(string)
+	var out []Row
+	for _, p := range splitComma(s) {
+		out = append(out, Row{"name": p, "bond": r["name"]})
+	}
+	return out
+}
+
+func lagType(r Row) (any, bool) {
+	mode, _ := r["mode"].(string)
+	if mode == "" {
+		return nil, false
+	}
+	if mode == "802.3ad" {
+		return "LACP", true
+	}
+	return "STATIC", true
+}
 
 // ianaType maps a RouterOS interface type to an iana-if-type identity.
 var ianaType = map[string]string{
@@ -142,6 +166,23 @@ func (m *Model) addInterfaces() {
 		}
 		return str("mac-address")(r)
 	})
+
+	// Bonds (read-only): the LAG and its members.
+	for _, c := range []string{"config", "state"} {
+		m.add(base+"/aggregation/"+c+"/lag-type", tBond, ifKeys, String, lagType)
+		m.add(base+"/aggregation/"+c+"/min-links", tBond, ifKeys, Uint32, uintField("min-links"))
+		m.add(base+"/ethernet/"+c+"/aggregate-id", tSlave, ifKeys, String, str("bond"))
+	}
+	m.add(base+"/aggregation/state/member", tBond, ifKeys, LeafList, func(r Row) (any, bool) {
+		s, _ := r["slaves"].(string)
+		l := splitComma(s)
+		return l, len(l) > 0
+	})
+
+	// VLAN interfaces (read-only). A RouterOS VLAN interface is a routed VLAN.
+	for _, c := range []string{"config", "state"} {
+		m.add(base+"/routed-vlan/"+c+"/vlan", tVLAN, ifKeys, Uint32, uintField("vlan-id"))
+	}
 
 	// RouterOS has no sub-interfaces here; every address and neighbour sits on index 0.
 	sub := func(ipField string) map[string]func(Row) (string, bool) {

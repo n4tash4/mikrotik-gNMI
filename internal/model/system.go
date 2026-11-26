@@ -2,7 +2,7 @@ package model
 
 import (
 	"fmt"
-	"regexp"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -11,15 +11,18 @@ import (
 var (
 	tIdentity = &Table{Resource: "system/identity", Single: true}
 	tResource = &Table{Resource: "system/resource", Single: true}
+	tCPU      = &Table{Resource: "system/resource/cpu"}
 	tClock    = &Table{Resource: "system/clock", Single: true}
 	tBoard    = &Table{Resource: "system/routerboard", Single: true}
 	tNTP      = &Table{Resource: "system/ntp/client", Single: true}
-	tNTPSrv   = &Table{Resource: "system/ntp/client", Expand: splitList("address", "servers")}
+	tNTPSrv   = &Table{Resource: "system/ntp/client", Expand: ntpServers}
 	tDNSSrv   = &Table{Resource: "ip/dns", Expand: splitList("address", "servers", "dynamic-servers")}
 	tUser     = &Table{Resource: "user"}
+	tMounts   = &Table{Needs: []string{"system/resource", "disk"}, Load: loadMounts}
+	tLogDest  = &Table{Needs: []string{"system/logging/action", "system/logging"}, Load: loadLogDest}
 )
 
-var noKeys = map[string]func(Row) (string, bool){}
+var noKeys = keyFns{}
 
 // splitList turns the comma-separated fields of one record into one record per entry.
 func splitList(out string, fields ...string) func(Row) []Row {
@@ -27,32 +30,33 @@ func splitList(out string, fields ...string) func(Row) []Row {
 		var rows []Row
 		for _, f := range fields {
 			s, _ := r[f].(string)
-			for _, v := range strings.Split(s, ",") {
-				if v = strings.TrimSpace(v); v != "" {
-					rows = append(rows, Row{out: v})
-				}
+			for _, v := range splitComma(s) {
+				rows = append(rows, Row{out: v})
 			}
 		}
 		return rows
 	}
 }
 
-var uptimePart = regexp.MustCompile(`(\d+)([wdhms])`)
+// ntpServers gives one row per configured server. The server the clock is
+// synchronised to also carries its stratum and the clock offset.
+func ntpServers(r Row) []Row {
+	s, _ := r["servers"].(string)
+	synced, _ := r["synced-server"].(string)
+	var rows []Row
+	for _, v := range splitComma(s) {
+		row := Row{"address": v}
+		if v == synced && r["status"] == "synchronized" {
+			row["stratum"] = r["synced-stratum"]
+			row["offset"] = r["system-offset"]
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
 
 // parseUptime reads a RouterOS duration such as "1w3d15h12m29s".
-func parseUptime(s string) (time.Duration, error) {
-	parts := uptimePart.FindAllStringSubmatch(s, -1)
-	if len(parts) == 0 {
-		return 0, fmt.Errorf("cannot read uptime %q", s)
-	}
-	unit := map[string]time.Duration{"w": 7 * 24 * time.Hour, "d": 24 * time.Hour, "h": time.Hour, "m": time.Minute, "s": time.Second}
-	var d time.Duration
-	for _, p := range parts {
-		n, _ := strconv.Atoi(p[1])
-		d += time.Duration(n) * unit[p[2]]
-	}
-	return d, nil
-}
+func parseUptime(s string) (time.Duration, error) { return parseDuration(s) }
 
 func firstWord(field string) func(Row) (any, bool) {
 	return func(r Row) (any, bool) {
@@ -81,18 +85,116 @@ func setBoolYesNo(field string) func(any) (map[string]any, error) {
 	}
 }
 
+func sub(a, b string) func(Row) (any, bool) {
+	return func(r Row) (any, bool) {
+		x, err1 := strconv.ParseUint(fmt.Sprint(r[a]), 10, 64)
+		y, err2 := strconv.ParseUint(fmt.Sprint(r[b]), 10, 64)
+		if err1 != nil || err2 != nil || y > x {
+			return nil, false
+		}
+		return x - y, true
+	}
+}
+
+// loadMounts gives the system flash and every mounted disk. Sizes are in
+// megabytes (10^6 bytes), as openconfig-system defines them.
+func loadMounts(f Fetch) ([]Row, error) {
+	var out []Row
+	res, err := f("system/resource")
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range res {
+		out = append(out, Row{"name": "flash", "size": r["total-hdd-space"], "free": r["free-hdd-space"], "read-only": "false"})
+	}
+	disks, err := f("disk")
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range disks {
+		mp, _ := d["mount-point"].(string)
+		if mp == "" || d["mounted"] != "true" {
+			continue
+		}
+		out = append(out, Row{"name": mp, "size": d["size"], "free": d["free"], "read-only": d["mount-read-only"]})
+	}
+	return out, nil
+}
+
+func megabytes(field string) func(Row) (any, bool) {
+	return func(r Row) (any, bool) {
+		n, err := strconv.ParseUint(fmt.Sprint(r[field]), 10, 64)
+		if err != nil {
+			return nil, false
+		}
+		return n / 1_000_000, true
+	}
+}
+
+func usedMegabytes(r Row) (any, bool) {
+	size, err1 := strconv.ParseUint(fmt.Sprint(r["size"]), 10, 64)
+	free, err2 := strconv.ParseUint(fmt.Sprint(r["free"]), 10, 64)
+	if err1 != nil || err2 != nil || free > size {
+		return nil, false
+	}
+	return (size - free) / 1_000_000, true
+}
+
+// loadLogDest gives one row per remote syslog server that at least one enabled
+// logging rule sends to.
+func loadLogDest(f Fetch) ([]Row, error) {
+	actions, err := f("system/logging/action")
+	if err != nil {
+		return nil, err
+	}
+	rules, err := f("system/logging")
+	if err != nil {
+		return nil, err
+	}
+	used := map[string]bool{}
+	for _, r := range rules {
+		if d, _ := rosBool(r, "disabled"); !d {
+			if a, ok := r["action"].(string); ok {
+				used[a] = true
+			}
+		}
+	}
+	var out []Row
+	for _, a := range actions {
+		host, _ := a["remote"].(string)
+		name, _ := a["name"].(string)
+		if a["target"] != "remote" || host == "" || host == "0.0.0.0" || !used[name] {
+			continue
+		}
+		row := Row{"host": host, "port": a["remote-port"]}
+		if src, _ := a["src-address"].(string); src != "" && src != "0.0.0.0" {
+			row["source"] = src
+		}
+		out = append(out, row)
+	}
+	return out, nil
+}
+
 func (m *Model) addSystem() {
 	m.add("/system/config/hostname", tIdentity, noKeys, String, str("name"), writable(setString("name")))
 	m.add("/system/state/hostname", tIdentity, noKeys, String, str("name"))
 
 	m.add("/system/state/software-version", tResource, noKeys, String, firstWord("version"))
-	m.add("/system/state/boot-time", tResource, noKeys, Uint64, func(r Row) (any, bool) {
+	uptime := func(r Row) (time.Duration, bool) {
 		s, _ := r["uptime"].(string)
 		d, err := parseUptime(s)
-		if err != nil {
+		return d, err == nil
+	}
+	m.add("/system/state/boot-time", tResource, noKeys, Uint64, func(r Row) (any, bool) {
+		d, ok := uptime(r)
+		if !ok {
 			return nil, false
 		}
 		return uint64(m.Now().Add(-d).Truncate(time.Second).UnixNano()), true
+	})
+	m.add("/system/state/up-time", tResource, noKeys, Uint64, func(r Row) (any, bool) {
+		d, ok := uptime(r)
+		return uint64(d), ok
 	})
 	m.add("/system/state/current-datetime", tClock, noKeys, String, func(r Row) (any, bool) {
 		d, _ := r["date"].(string)
@@ -111,34 +213,62 @@ func (m *Model) addSystem() {
 	m.add("/system/clock/state/timezone-name", tClock, noKeys, String, str("time-zone-name"))
 
 	m.add("/system/memory/state/physical", tResource, noKeys, Uint64, uintField("total-memory"))
+	m.add("/system/memory/state/free", tResource, noKeys, Uint64, uintField("free-memory"))
+	m.add("/system/memory/state/used", tResource, noKeys, Uint64, sub("total-memory", "free-memory"))
 
-	cpu := map[string]func(Row) (string, bool){"index": keyConst("ALL")}
-	m.add("/system/cpus/cpu[index]/state/index", tResource, cpu, String, constant("ALL"))
-	m.add("/system/cpus/cpu[index]/state/total/instant", tResource, cpu, Uint32, uintField("cpu-load"))
+	all := keyFns{"index": keyConst("ALL")}
+	m.add("/system/cpus/cpu[index]/state/index", tResource, all, String, constant("ALL"))
+	m.add("/system/cpus/cpu[index]/state/total/instant", tResource, all, Uint32, uintField("cpu-load"))
+	core := keyFns{"index": func(r Row) (string, bool) {
+		s, _ := r["cpu"].(string)
+		n := strings.TrimPrefix(s, "cpu")
+		_, err := strconv.ParseUint(n, 10, 32)
+		return n, err == nil && n != ""
+	}}
+	m.add("/system/cpus/cpu[index]/state/index", tCPU, core, Uint32, func(r Row) (any, bool) {
+		k, ok := core["index"](r)
+		n, _ := strconv.ParseUint(k, 10, 32)
+		return n, ok
+	})
+	m.add("/system/cpus/cpu[index]/state/total/instant", tCPU, core, Uint32, uintField("load"))
+	m.add("/system/cpus/cpu[index]/state/hardware-interrupt/instant", tCPU, core, Uint32, uintField("irq"))
+
+	mounts := keyFns{"name": keyField("name")}
+	const mp = "/system/mount-points/mount-point[name]/state/"
+	m.add(mp+"name", tMounts, mounts, String, str("name"))
+	m.add(mp+"size", tMounts, mounts, Uint64, megabytes("size"))
+	m.add(mp+"available", tMounts, mounts, Uint64, megabytes("free"))
+	m.add(mp+"utilized", tMounts, mounts, Uint64, usedMegabytes)
+	m.add(mp+"read-only", tMounts, mounts, Bool, boolField("read-only"))
 
 	m.add("/system/ntp/config/enabled", tNTP, noKeys, Bool, boolField("enabled"), writable(setBoolYesNo("enabled")))
 	m.add("/system/ntp/state/enabled", tNTP, noKeys, Bool, boolField("enabled"))
-	ntp := map[string]func(Row) (string, bool){"address": keyField("address")}
-	m.add("/system/ntp/servers/server[address]/config/address", tNTPSrv, ntp, String, str("address"))
-	m.add("/system/ntp/servers/server[address]/state/address", tNTPSrv, ntp, String, str("address"))
+	ntp := keyFns{"address": keyField("address")}
+	m.both("/system/ntp/servers/server[address]", "address", tNTPSrv, ntp, String, str("address"))
+	m.add("/system/ntp/servers/server[address]/state/stratum", tNTPSrv, ntp, Uint32, uintField("stratum"))
+	m.add("/system/ntp/servers/server[address]/state/offset", tNTPSrv, ntp, Int64, func(r Row) (any, bool) {
+		s, ok := r["offset"].(string)
+		if !ok {
+			return nil, false
+		}
+		ms, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return nil, false
+		}
+		return int64(math.Round(ms * 1e6)), true // RouterOS reports milliseconds; OpenConfig wants nanoseconds
+	})
 
-	dns := map[string]func(Row) (string, bool){"address": keyField("address")}
-	m.add("/system/dns/servers/server[address]/config/address", tDNSSrv, dns, String, str("address"))
-	m.add("/system/dns/servers/server[address]/state/address", tDNSSrv, dns, String, str("address"))
+	dns := keyFns{"address": keyField("address")}
+	m.both("/system/dns/servers/server[address]", "address", tDNSSrv, dns, String, str("address"))
 	m.add("/system/dns/servers/server[address]/state/port", tDNSSrv, dns, Uint32, constant(uint64(53)))
 
-	users := map[string]func(Row) (string, bool){"username": keyField("name")}
-	for _, c := range []string{"config", "state"} {
-		m.add("/system/aaa/authentication/users/user[username]/"+c+"/username", tUser, users, String, str("name"))
-		m.add("/system/aaa/authentication/users/user[username]/"+c+"/role", tUser, users, String, str("group"))
-	}
+	users := keyFns{"username": keyField("name")}
+	m.both("/system/aaa/authentication/users/user[username]", "username", tUser, users, String, str("name"))
+	m.both("/system/aaa/authentication/users/user[username]", "role", tUser, users, String, str("group"))
 
-	chassis := map[string]func(Row) (string, bool){"name": keyConst("chassis")}
-	m.add("/components/component[name]/state/name", tResource, chassis, String, constant("chassis"))
-	m.add("/components/component[name]/state/type", tResource, chassis, String, constant("CHASSIS"), withIdentity("openconfig-platform-types"))
-	m.add("/components/component[name]/state/description", tResource, chassis, String, str("board-name"))
-	m.add("/components/component[name]/state/mfg-name", tResource, chassis, String, str("platform"))
-	m.add("/components/component[name]/state/software-version", tResource, chassis, String, firstWord("version"))
-	m.add("/components/component[name]/state/part-no", tBoard, chassis, String, str("model"))
-	m.add("/components/component[name]/state/serial-no", tBoard, chassis, String, str("serial-number"))
+	logs := keyFns{"host": keyField("host")}
+	const rs = "/system/logging/remote-servers/remote-server[host]"
+	m.both(rs, "host", tLogDest, logs, String, str("host"))
+	m.both(rs, "remote-port", tLogDest, logs, Uint32, uintField("port"))
+	m.both(rs, "source-address", tLogDest, logs, String, str("source"))
 }

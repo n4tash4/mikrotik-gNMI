@@ -4,6 +4,7 @@ go 1.27.3
 
 require (
 	github.com/openconfig/gnmi v0.14.1
+	github.com/openconfig/gnoi v0.8.0
 	google.golang.org/grpc v1.85.0
 )
 

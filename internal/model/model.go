@@ -1,9 +1,12 @@
 // Package model maps OpenConfig paths onto RouterOS REST resources.
 //
 // Each exposed leaf is a template such as /interfaces/interface[name]/state/mtu
-// bound to a Table (a REST resource) and a function that reads the value from
-// one RouterOS record. A request path selects every leaf under it. List keys in
-// the request filter the records; keys left out select all of them.
+// bound to a Table and a function that reads the value from one row of it. A
+// request path selects every leaf under it. List keys in the request filter the
+// rows; keys left out select all of them.
+//
+// Writes are planned against an in-memory copy of the device's records first.
+// Nothing is sent until every operation in a Set request has been checked.
 package model
 
 import (
@@ -11,6 +14,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	pb "github.com/openconfig/gnmi/proto/gnmi"
@@ -27,34 +31,60 @@ type Device interface {
 	Rows(ctx context.Context, resource string) ([]Row, error)
 	SetSingleton(ctx context.Context, resource string, fields map[string]any) error
 	PatchItem(ctx context.Context, resource, id string, fields map[string]any) error
+	Create(ctx context.Context, resource string, fields map[string]any) (Row, error)
+	Remove(ctx context.Context, resource, id string) error
 }
 
-// Kind is the type of a leaf value.
+// Kind is the YANG type of a leaf value.
 type Kind int
 
 const (
-	String Kind = iota
-	Bool
-	Uint32
-	Uint64
+	String   Kind = iota
+	Bool          // boolean
+	Uint32        // uint8, uint16, uint32
+	Uint64        // uint64, counter64, timeticks64
+	Int64         // int64
+	Decimal       // decimal64
+	Float         // ieeefloat32
+	LeafList      // leaf-list of strings
 )
 
-// Table is one REST resource.
+// Fetch returns the raw rows of a REST resource, once per request.
+type Fetch func(resource string) ([]Row, error)
+
+// Table is where a leaf's rows come from.
 type Table struct {
+	// Resource is the REST resource. Without Load, its rows are the table rows.
 	Resource string
 	// Single marks a resource that returns one object, not a list. It is
-	// updated with POST <resource>/set. Records of any other table are
-	// updated with PATCH <resource>/<.id>.
+	// updated with POST <resource>/set; records of other tables are updated
+	// with PATCH <resource>/<.id>.
 	Single bool
-	// Expand turns one fetched record into several, for a value that holds a
-	// comma-separated list. Expanded rows cannot be written.
+	// Expand turns one record into several, for a value holding a list.
 	Expand func(Row) []Row
+	// Load builds the rows from one or more resources, for joins and
+	// synthetic rows. Needs lists the resources Load reads, so they can be
+	// fetched in parallel first. Rows from Load or Expand cannot be written
+	// with a plain field setter.
+	Load  func(Fetch) ([]Row, error)
+	Needs []string
+}
+
+func (t *Table) resources() []string {
+	if t.Load != nil {
+		return t.Needs
+	}
+	return []string{t.Resource}
 }
 
 type elem struct {
 	name string
-	key  string // name of the list key, or "" when the element is not a list
+	keys []string
 }
+
+// keyFns maps a list key to the function that reads it from a row. A key can
+// be named "elem.key" when the same key name is used at two levels.
+type keyFns map[string]func(Row) (string, bool)
 
 type leaf struct {
 	elems    []elem
@@ -63,37 +93,72 @@ type leaf struct {
 	identity string // module prefix for an identityref value in JSON_IETF
 	config   bool
 	get      func(Row) (any, bool)
-	keys     map[string]func(Row) (string, bool)
-	set      func(any) (map[string]any, error) // nil means read-only
+	keys     keyFns
+	set      func(any) (map[string]any, error) // plain field write
+	plan     func(*view, Keys, any) error      // write that needs the device's records
+	del      func(*view, Keys) error           // delete of this leaf
+}
+
+// Keys holds the list keys of a concrete path, by "elem.key".
+type Keys map[string]string
+
+// Get returns a key by its short name.
+func (k Keys) Get(name string) string {
+	for q, v := range k {
+		if q == name || strings.HasSuffix(q, "."+name) {
+			return v
+		}
+	}
+	return ""
+}
+
+// entry is a list entry that can be deleted as a whole.
+type entry struct {
+	elems []elem
+	keys  keyFns
+	del   func(*view, Keys) error
 }
 
 // Update is one leaf value at a concrete path.
 type Update struct {
 	Path     *pb.Path
-	Val      any // string, bool, uint64
+	Val      any // string, bool, uint64, int64, float64, []string or Identity
 	Kind     Kind
 	Identity string
 }
 
+// Identity is an identityref value whose module differs from row to row.
+type Identity struct{ Module, Name string }
+
 // Model holds every exposed leaf.
 type Model struct {
-	leaves []*leaf
-	// Now is the clock used for values derived from uptime.
+	leaves  []*leaf
+	entries []*entry
+	// Now is the clock used for values derived from uptimes.
 	Now func() time.Time
+	// Parallel is how many REST calls a Get may have open at once.
+	Parallel int
 }
 
 func New() *Model {
-	m := &Model{Now: time.Now}
+	m := &Model{Now: time.Now, Parallel: 6}
 	m.addSystem()
+	m.addPlatform()
 	m.addInterfaces()
+	m.addEthernet()
+	m.addLLDP()
+	m.addNetworkInstances()
+	m.addDNSHosts()
 	return m
 }
 
 // Modules lists the OpenConfig models the exposed leaves belong to.
 func Modules() []string {
 	return []string{
-		"openconfig-system", "openconfig-interfaces", "openconfig-if-ethernet",
-		"openconfig-if-ip", "openconfig-platform",
+		"openconfig-system", "openconfig-platform", "openconfig-platform-fan", "openconfig-platform-psu",
+		"openconfig-interfaces", "openconfig-if-ethernet", "openconfig-if-ip", "openconfig-if-aggregate",
+		"openconfig-vlan", "openconfig-lldp", "openconfig-network-instance", "openconfig-bgp",
+		"openconfig-aft", "openconfig-local-routing",
 	}
 }
 
@@ -101,7 +166,7 @@ func parsePath(p string) []elem {
 	var out []elem
 	for _, seg := range strings.Split(strings.Trim(p, "/"), "/") {
 		if i := strings.Index(seg, "["); i >= 0 {
-			out = append(out, elem{name: seg[:i], key: strings.TrimSuffix(seg[i+1:], "]")})
+			out = append(out, elem{name: seg[:i], keys: strings.Split(strings.TrimSuffix(seg[i+1:], "]"), ",")})
 		} else {
 			out = append(out, elem{name: seg})
 		}
@@ -109,26 +174,68 @@ func parsePath(p string) []elem {
 	return out
 }
 
-func (m *Model) add(path string, t *Table, keys map[string]func(Row) (string, bool), k Kind, get func(Row) (any, bool), opts ...func(*leaf)) {
+func (k keyFns) fn(e elem, key string) func(Row) (string, bool) {
+	if f := k[e.name+"."+key]; f != nil {
+		return f
+	}
+	return k[key]
+}
+
+func checkKeys(path string, elems []elem, keys keyFns) {
+	for _, e := range elems {
+		for _, k := range e.keys {
+			if keys.fn(e, k) == nil {
+				panic("model: no key function for " + k + " in " + path)
+			}
+		}
+	}
+}
+
+type opt func(*leaf)
+
+func withIdentity(module string) opt { return func(l *leaf) { l.identity = module } }
+
+func writable(set func(any) (map[string]any, error)) opt { return func(l *leaf) { l.set = set } }
+
+func planned(p func(*view, Keys, any) error) opt { return func(l *leaf) { l.plan = p } }
+
+func deletable(d func(*view, Keys) error) opt { return func(l *leaf) { l.del = d } }
+
+func (m *Model) add(path string, t *Table, keys keyFns, k Kind, get func(Row) (any, bool), opts ...opt) {
 	l := &leaf{elems: parsePath(path), table: t, kind: k, get: get, keys: keys}
 	for _, e := range l.elems {
 		if e.name == "config" {
 			l.config = true
 		}
-		if e.key != "" && keys[e.key] == nil {
-			panic("model: no key function for " + e.key + " in " + path)
-		}
 	}
+	checkKeys(path, l.elems, keys)
 	for _, o := range opts {
 		o(l)
+	}
+	if l.set != nil && (t.Load != nil || t.Expand != nil) {
+		panic("model: a plain setter needs a table of device records: " + path)
 	}
 	m.leaves = append(m.leaves, l)
 }
 
-func withIdentity(module string) func(*leaf) { return func(l *leaf) { l.identity = module } }
+// both adds the same leaf under config and state.
+func (m *Model) both(prefix, name string, t *Table, keys keyFns, k Kind, get func(Row) (any, bool), opts ...opt) {
+	m.add(prefix+"/config/"+name, t, keys, k, get, opts...)
+	var ro []opt
+	for _, o := range opts {
+		probe := &leaf{}
+		o(probe)
+		if probe.identity != "" {
+			ro = append(ro, o)
+		}
+	}
+	m.add(prefix+"/state/"+name, t, keys, k, get, ro...)
+}
 
-func writable(set func(any) (map[string]any, error)) func(*leaf) {
-	return func(l *leaf) { l.set = set }
+func (m *Model) addEntry(path string, keys keyFns, del func(*view, Keys) error) {
+	e := &entry{elems: parsePath(path), keys: keys, del: del}
+	checkKeys(path, e.elems, keys)
+	m.entries = append(m.entries, e)
 }
 
 func stripModule(name string) string {
@@ -138,23 +245,30 @@ func stripModule(name string) string {
 	return name
 }
 
-// match reports whether req selects l, and returns the key filters it implies.
-func match(l *leaf, req *pb.Path) (filters map[string]string, ok bool) {
-	if len(req.GetElem()) > len(l.elems) {
+// match reports whether req selects a path made of elems, and returns the key
+// filters it implies, by "elem.key".
+func match(elems []elem, req *pb.Path) (Keys, bool) {
+	if len(req.GetElem()) > len(elems) {
 		return nil, false
 	}
-	filters = map[string]string{}
+	filters := Keys{}
 	for i, re := range req.GetElem() {
-		te := l.elems[i]
+		te := elems[i]
 		if n := stripModule(re.GetName()); n != "*" && n != te.name {
 			return nil, false
 		}
 		for k, v := range re.GetKey() {
-			if k != te.key {
+			found := false
+			for _, tk := range te.keys {
+				if tk == k {
+					found = true
+				}
+			}
+			if !found {
 				return nil, false
 			}
 			if v != "*" {
-				filters[k] = v
+				filters[te.name+"."+k] = v
 			}
 		}
 	}
@@ -171,17 +285,79 @@ func typeAllows(l *leaf, t pb.GetRequest_DataType) bool {
 	return true
 }
 
-// rowCache keeps the rows fetched for each resource during one call.
-type rowCache map[string][]Row
+// cache holds the rows fetched during one call. Resources a device does not
+// have read as empty.
+type cache struct {
+	ctx    context.Context
+	dev    Device
+	mu     sync.Mutex
+	raw    map[string][]Row
+	loaded map[*Table][]Row
+}
 
-func (c rowCache) rows(ctx context.Context, dev Device, t *Table) ([]Row, error) {
-	raw, ok := c[t.Resource]
-	if !ok {
-		var err error
-		if raw, err = dev.Rows(ctx, t.Resource); err != nil {
+func newCache(ctx context.Context, dev Device) *cache {
+	return &cache{ctx: ctx, dev: dev, raw: map[string][]Row{}, loaded: map[*Table][]Row{}}
+}
+
+func (c *cache) fetch(res string) ([]Row, error) {
+	c.mu.Lock()
+	rows, ok := c.raw[res]
+	c.mu.Unlock()
+	if ok {
+		return rows, nil
+	}
+	rows, err := c.dev.Rows(c.ctx, res)
+	if err != nil {
+		if !routeros.IsMissing(err) {
 			return nil, err
 		}
-		c[t.Resource] = raw
+		rows = nil
+	}
+	c.mu.Lock()
+	c.raw[res] = rows
+	c.mu.Unlock()
+	return rows, nil
+}
+
+// prefetch reads resources in parallel, at most n at once.
+func (c *cache) prefetch(resources []string, n int) error {
+	if n < 1 {
+		n = 1
+	}
+	sem := make(chan struct{}, n)
+	var wg sync.WaitGroup
+	var once sync.Once
+	var first error
+	for _, r := range resources {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(r string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if _, err := c.fetch(r); err != nil {
+				once.Do(func() { first = err })
+			}
+		}(r)
+	}
+	wg.Wait()
+	return first
+}
+
+func (c *cache) rows(t *Table) ([]Row, error) {
+	if t.Load != nil {
+		if r, ok := c.loaded[t]; ok {
+			return r, nil
+		}
+		rows, err := t.Load(c.fetch)
+		if err != nil {
+			return nil, err
+		}
+		c.loaded[t] = rows
+		return rows, nil
+	}
+	raw, err := c.fetch(t.Resource)
+	if err != nil {
+		return nil, err
 	}
 	if t.Expand == nil {
 		return raw, nil
@@ -193,25 +369,38 @@ func (c rowCache) rows(ctx context.Context, dev Device, t *Table) ([]Row, error)
 	return out, nil
 }
 
-func concretePath(l *leaf, row Row) (*pb.Path, bool) {
+func concretePath(elems []elem, keys keyFns, row Row) (*pb.Path, bool) {
 	p := &pb.Path{}
-	for _, e := range l.elems {
+	for _, e := range elems {
 		pe := &pb.PathElem{Name: e.name}
-		if e.key != "" {
-			v, ok := l.keys[e.key](row)
-			if !ok {
-				return nil, false
+		if len(e.keys) > 0 {
+			pe.Key = map[string]string{}
+			for _, k := range e.keys {
+				v, ok := keys.fn(e, k)(row)
+				if !ok {
+					return nil, false
+				}
+				pe.Key[k] = v
 			}
-			pe.Key = map[string]string{e.key: v}
 		}
 		p.Elem = append(p.Elem, pe)
 	}
 	return p, true
 }
 
-func rowMatches(l *leaf, row Row, filters map[string]string) bool {
-	for k, want := range filters {
-		if got, ok := l.keys[k](row); !ok || got != want {
+func rowMatches(elems []elem, keys keyFns, row Row, filters Keys) bool {
+	for q, want := range filters {
+		name, k, _ := strings.Cut(q, ".")
+		var f func(Row) (string, bool)
+		for _, e := range elems {
+			if e.name == name {
+				f = keys.fn(e, k)
+			}
+		}
+		if f == nil {
+			return false
+		}
+		if got, ok := f(row); !ok || got != want {
 			return false
 		}
 	}
@@ -243,161 +432,238 @@ func (m *Model) Get(ctx context.Context, dev Device, paths []*pb.Path, typ pb.Ge
 	if len(paths) == 0 {
 		paths = []*pb.Path{{}}
 	}
-	cache := rowCache{}
-	seen := map[string]bool{}
-	var out []Update
+	type sel struct {
+		l       *leaf
+		filters Keys
+	}
+	var sels [][]sel
+	need := map[string]bool{}
+	var order []string
 	for _, req := range paths {
-		matched, filtered, produced := false, false, false
+		var s []sel
 		for _, l := range m.leaves {
-			filters, ok := match(l, req)
+			filters, ok := match(l.elems, req)
 			if !ok {
 				continue
 			}
-			matched = true
-			filtered = filtered || len(filters) > 0
+			s = append(s, sel{l, filters})
 			if !typeAllows(l, typ) {
 				continue
 			}
-			rows, err := cache.rows(ctx, dev, l.table)
+			for _, r := range l.table.resources() {
+				if !need[r] {
+					need[r] = true
+					order = append(order, r)
+				}
+			}
+		}
+		if len(s) == 0 {
+			return nil, status.Errorf(codes.NotFound, "path %s is not supported", PathString(req))
+		}
+		sels = append(sels, s)
+	}
+	c := newCache(ctx, dev)
+	if err := c.prefetch(order, m.Parallel); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var out []Update
+	for i, s := range sels {
+		filtered, produced := false, false
+		for _, x := range s {
+			filtered = filtered || len(x.filters) > 0
+			if !typeAllows(x.l, typ) {
+				continue
+			}
+			rows, err := c.rows(x.l.table)
 			if err != nil {
 				return nil, err
 			}
 			for _, row := range rows {
-				if !rowMatches(l, row, filters) {
+				if !rowMatches(x.l.elems, x.l.keys, row, x.filters) {
 					continue
 				}
-				v, ok := l.get(row)
+				v, ok := x.l.get(row)
 				if !ok {
 					continue
 				}
-				p, ok := concretePath(l, row)
+				p, ok := concretePath(x.l.elems, x.l.keys, row)
 				if !ok {
 					continue
 				}
 				produced = true
-				if s := PathString(p); !seen[s] {
-					seen[s] = true
-					out = append(out, Update{Path: p, Val: v, Kind: l.kind, Identity: l.identity})
+				if ps := PathString(p); !seen[ps] {
+					seen[ps] = true
+					out = append(out, Update{Path: p, Val: v, Kind: x.l.kind, Identity: x.l.identity})
 				}
 			}
 		}
-		if !matched {
-			return nil, status.Errorf(codes.NotFound, "path %s is not supported", PathString(req))
-		}
 		if filtered && !produced {
-			return nil, status.Errorf(codes.NotFound, "no entry matches %s", PathString(req))
+			return nil, status.Errorf(codes.NotFound, "no entry matches %s", PathString(paths[i]))
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return PathString(out[i].Path) < PathString(out[j].Path) })
 	return out, nil
 }
 
-// SetOp is one update or replace of a leaf.
+// SetOp is one update or replace of a leaf. Replace is handled as update.
 type SetOp struct {
 	Path *pb.Path
 	Val  *pb.TypedValue
 }
 
-type patch struct {
-	table  *Table
-	id     string
-	fields map[string]any
-}
-
-// Set checks every operation, then applies them. RouterOS has no transaction
-// across REST calls, so a failure partway through is not rolled back. Writes
-// to the same record are combined into one call.
-func (m *Model) Set(ctx context.Context, dev Device, ops []SetOp) error {
-	cache := rowCache{}
-	var order []string
-	patches := map[string]*patch{}
-	for _, op := range ops {
-		l, filters, err := m.resolveLeaf(op.Path)
-		if err != nil {
+// Set checks every delete and update, then applies them: deletes first, as
+// gNMI requires. RouterOS has no transaction across REST calls, so a failure
+// while applying is not rolled back.
+func (m *Model) Set(ctx context.Context, dev Device, deletes []*pb.Path, ops []SetOp) error {
+	v := newView(newCache(ctx, dev))
+	for _, p := range deletes {
+		if err := m.planDelete(v, p); err != nil {
 			return err
-		}
-		if l.set == nil {
-			return status.Errorf(codes.InvalidArgument, "path %s is read-only", PathString(op.Path))
-		}
-		v, err := decode(l.kind, op.Val)
-		if err != nil {
-			return status.Errorf(codes.InvalidArgument, "%s: %v", PathString(op.Path), err)
-		}
-		fields, err := l.set(v)
-		if err != nil {
-			return status.Errorf(codes.InvalidArgument, "%s: %v", PathString(op.Path), err)
-		}
-		rows, err := cache.rows(ctx, dev, l.table)
-		if err != nil {
-			return err
-		}
-		var target Row
-		for _, r := range rows {
-			if rowMatches(l, r, filters) {
-				target = r
-				break
-			}
-		}
-		if target == nil {
-			return status.Errorf(codes.NotFound, "no entry matches %s", PathString(op.Path))
-		}
-		id := ""
-		if !l.table.Single {
-			id, _ = target[".id"].(string)
-			if id == "" {
-				return status.Errorf(codes.Internal, "record for %s has no .id", PathString(op.Path))
-			}
-		}
-		key := l.table.Resource + "\x00" + id
-		p := patches[key]
-		if p == nil {
-			p = &patch{table: l.table, id: id, fields: map[string]any{}}
-			patches[key] = p
-			order = append(order, key)
-		}
-		for k, f := range fields {
-			p.fields[k] = f
 		}
 	}
-	for _, key := range order {
-		p := patches[key]
-		var err error
-		if p.table.Single {
-			err = dev.SetSingleton(ctx, p.table.Resource, p.fields)
-		} else {
-			err = dev.PatchItem(ctx, p.table.Resource, p.id, p.fields)
-		}
-		if err != nil {
+	for _, op := range ops {
+		if err := m.planUpdate(v, op); err != nil {
 			return err
+		}
+	}
+	return v.apply(ctx, dev)
+}
+
+func (m *Model) planUpdate(v *view, op SetOp) error {
+	l, keys, err := m.resolveLeaf(op.Path)
+	if err != nil {
+		return err
+	}
+	if l.set == nil && l.plan == nil {
+		return status.Errorf(codes.InvalidArgument, "path %s is read-only", PathString(op.Path))
+	}
+	val, err := decode(l.kind, op.Val)
+	if err != nil {
+		return status.Errorf(codes.InvalidArgument, "%s: %v", PathString(op.Path), err)
+	}
+	if l.plan != nil {
+		if err := l.plan(v, keys, val); err != nil {
+			return asInvalid(op.Path, err)
+		}
+		return nil
+	}
+	fields, err := l.set(val)
+	if err != nil {
+		return status.Errorf(codes.InvalidArgument, "%s: %v", PathString(op.Path), err)
+	}
+	rows, err := v.rows(l.table.Resource)
+	if err != nil {
+		return err
+	}
+	var target Row
+	for _, r := range rows {
+		if rowMatches(l.elems, l.keys, r, keys) {
+			target = r
+			break
+		}
+	}
+	if target == nil {
+		return status.Errorf(codes.NotFound, "no entry matches %s", PathString(op.Path))
+	}
+	if l.table.Single {
+		v.setSingle(l.table.Resource, target, fields)
+		return nil
+	}
+	id, _ := target[".id"].(string)
+	if id == "" {
+		return status.Errorf(codes.Internal, "record for %s has no .id", PathString(op.Path))
+	}
+	v.patch(l.table.Resource, id, fields)
+	return nil
+}
+
+func (m *Model) planDelete(v *view, p *pb.Path) error {
+	if hasWildcard(p) {
+		return status.Errorf(codes.InvalidArgument, "%s: wildcards are not allowed in a Set", PathString(p))
+	}
+	for _, e := range m.entries {
+		if len(e.elems) != len(p.GetElem()) {
+			continue
+		}
+		keys, ok := match(e.elems, p)
+		if !ok {
+			continue
+		}
+		if err := requireKeys(p, e.elems, keys); err != nil {
+			return err
+		}
+		return asInvalid(p, e.del(v, keys))
+	}
+	l, keys, err := m.resolveLeaf(p)
+	if status.Code(err) == codes.NotFound {
+		for _, l := range m.leaves {
+			if _, ok := match(l.elems, p); ok {
+				return status.Errorf(codes.InvalidArgument, "deleting %s is not supported", PathString(p))
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if l.del == nil {
+		return status.Errorf(codes.InvalidArgument, "deleting %s is not supported", PathString(p))
+	}
+	return asInvalid(p, l.del(v, keys))
+}
+
+func asInvalid(p *pb.Path, err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	return status.Errorf(codes.InvalidArgument, "%s: %v", PathString(p), err)
+}
+
+func hasWildcard(p *pb.Path) bool {
+	for _, pe := range p.GetElem() {
+		if stripModule(pe.GetName()) == "*" {
+			return true
+		}
+		for _, v := range pe.GetKey() {
+			if v == "*" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func requireKeys(p *pb.Path, elems []elem, keys Keys) error {
+	for _, e := range elems {
+		for _, k := range e.keys {
+			if _, ok := keys[e.name+"."+k]; !ok {
+				return status.Errorf(codes.InvalidArgument, "%s: the key %q is required", PathString(p), k)
+			}
 		}
 	}
 	return nil
 }
 
-// resolveLeaf finds the one leaf an update path names. Every list element
-// must carry its key.
-func (m *Model) resolveLeaf(p *pb.Path) (*leaf, map[string]string, error) {
+// resolveLeaf finds the one leaf a Set path names. Every list key is required.
+func (m *Model) resolveLeaf(p *pb.Path) (*leaf, Keys, error) {
+	if hasWildcard(p) {
+		return nil, nil, status.Errorf(codes.InvalidArgument, "%s: wildcards are not allowed in a Set", PathString(p))
+	}
 	for _, l := range m.leaves {
 		if len(l.elems) != len(p.GetElem()) {
 			continue
 		}
-		filters, ok := match(l, p)
+		keys, ok := match(l.elems, p)
 		if !ok {
 			continue
 		}
-		for _, e := range l.elems {
-			if e.key != "" {
-				if _, ok := filters[e.key]; !ok {
-					return nil, nil, status.Errorf(codes.InvalidArgument, "%s: the key %q is required", PathString(p), e.key)
-				}
-			}
+		if err := requireKeys(p, l.elems, keys); err != nil {
+			return nil, nil, err
 		}
-		for _, pe := range p.GetElem() {
-			if stripModule(pe.GetName()) == "*" {
-				return nil, nil, status.Errorf(codes.InvalidArgument, "%s: wildcards are not allowed in a Set", PathString(p))
-			}
-		}
-		return l, filters, nil
+		return l, keys, nil
 	}
 	return nil, nil, status.Errorf(codes.NotFound, "path %s is not supported", PathString(p))
 }
