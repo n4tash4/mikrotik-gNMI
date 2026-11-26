@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -29,6 +30,24 @@ type view struct {
 	rowsBy  map[string][]Row
 	actions []*action
 	nextTmp int
+
+	builders []*builder
+}
+
+// Order in which finish runs builders: what others refer to (new interfaces)
+// first, then ordinary records, then edits that cover records made earlier.
+const (
+	buildEarly = iota
+	buildNormal
+	buildLate
+)
+
+// builder collects the leaves of one record that arrive as separate updates.
+type builder struct {
+	key    string
+	prio   int
+	fields map[string]any
+	commit func(fields map[string]any) error
 }
 
 func newView(c *cache) *view { return &view{c: c, rowsBy: map[string][]Row{}} }
@@ -167,5 +186,36 @@ func (v *view) apply(ctx context.Context, dev Device) error {
 			return err
 		}
 	}
+	return nil
+}
+
+// build returns the field map shared by every leaf update that names the same
+// record key. commit runs once, from finish, after all updates are planned.
+// A later call with the same key reuses the first commit.
+func (v *view) build(key string, commit func(fields map[string]any) error) map[string]any {
+	return v.buildAt(buildNormal, key, commit)
+}
+
+func (v *view) buildAt(prio int, key string, commit func(fields map[string]any) error) map[string]any {
+	for _, b := range v.builders {
+		if b.key == key {
+			return b.fields
+		}
+	}
+	b := &builder{key: key, prio: prio, fields: map[string]any{}, commit: commit}
+	v.builders = append(v.builders, b)
+	return b.fields
+}
+
+// finish runs every builder's commit. Deletes were planned before updates, so
+// a delete and a create of the same record in one Set arrive in that order.
+func (v *view) finish() error {
+	sort.SliceStable(v.builders, func(i, j int) bool { return v.builders[i].prio < v.builders[j].prio })
+	for _, b := range v.builders {
+		if err := b.commit(b.fields); err != nil {
+			return err
+		}
+	}
+	v.builders = nil
 	return nil
 }

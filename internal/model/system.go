@@ -3,6 +3,7 @@ package model
 import (
 	"fmt"
 	"math"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -175,6 +176,92 @@ func loadLogDest(f Fetch) ([]Row, error) {
 	return out, nil
 }
 
+// serverList edits the comma-separated server list of a singleton: NTP
+// servers or DNS servers. check validates an address that is added.
+type serverList struct {
+	res, field, what string
+	dynamic          string // field with servers the device learned; they cannot be deleted
+	check            func(string) error
+}
+
+func checkNTPServer(s string) error {
+	if _, err := netip.ParseAddr(s); err == nil {
+		return nil
+	}
+	if strings.ContainsAny(s, ", ") {
+		return fmt.Errorf("%q is not a valid NTP server", s)
+	}
+	return checkHostname(s)
+}
+
+func checkDNSServer(s string) error {
+	if _, err := netip.ParseAddr(s); err != nil {
+		return fmt.Errorf("%q is not an IP address", s)
+	}
+	return nil
+}
+
+func (l serverList) row(v *view) (Row, error) {
+	rows, err := v.rows(l.res)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("the device has no %s", l.what)
+	}
+	return rows[0], nil
+}
+
+func (l serverList) add(v *view, k Keys, val any) error {
+	addr := k.Get("address")
+	if s, _ := val.(string); s != addr {
+		return fmt.Errorf("the address leaf must equal the list key")
+	}
+	if err := l.check(addr); err != nil {
+		return err
+	}
+	row, err := l.row(v)
+	if err != nil {
+		return err
+	}
+	have := splitComma(str2(row, l.field))
+	for _, h := range have {
+		if h == addr {
+			return nil
+		}
+	}
+	v.setSingle(l.res, row, map[string]any{l.field: strings.Join(append(have, addr), ",")})
+	return nil
+}
+
+func (l serverList) remove(v *view, k Keys) error {
+	addr := k.Get("address")
+	rows, err := v.rows(l.res)
+	if err != nil || len(rows) == 0 {
+		return err // nothing configured, so nothing to delete
+	}
+	row := rows[0]
+	var kept []string
+	found := false
+	for _, h := range splitComma(str2(row, l.field)) {
+		if h == addr {
+			found = true
+			continue
+		}
+		kept = append(kept, h)
+	}
+	if !found {
+		for _, d := range splitComma(str2(row, l.dynamic)) {
+			if l.dynamic != "" && d == addr {
+				return fmt.Errorf("%s is a dynamic server learned by the device and cannot be deleted", addr)
+			}
+		}
+		return nil
+	}
+	v.setSingle(l.res, row, map[string]any{l.field: strings.Join(kept, ",")})
+	return nil
+}
+
 func (m *Model) addSystem() {
 	m.add("/system/config/hostname", tIdentity, noKeys, String, str("name"), writable(setString("name")))
 	m.add("/system/state/hostname", tIdentity, noKeys, String, str("name"))
@@ -244,7 +331,9 @@ func (m *Model) addSystem() {
 	m.add("/system/ntp/config/enabled", tNTP, noKeys, Bool, boolField("enabled"), writable(setBoolYesNo("enabled")))
 	m.add("/system/ntp/state/enabled", tNTP, noKeys, Bool, boolField("enabled"))
 	ntp := keyFns{"address": keyField("address")}
-	m.both("/system/ntp/servers/server[address]", "address", tNTPSrv, ntp, String, str("address"))
+	ntpList := serverList{res: "system/ntp/client", field: "servers", what: "NTP client", check: checkNTPServer}
+	m.both("/system/ntp/servers/server[address]", "address", tNTPSrv, ntp, String, str("address"), planned(ntpList.add))
+	m.addEntry("/system/ntp/servers/server[address]", ntp, ntpList.remove)
 	m.add("/system/ntp/servers/server[address]/state/stratum", tNTPSrv, ntp, Uint32, uintField("stratum"))
 	m.add("/system/ntp/servers/server[address]/state/offset", tNTPSrv, ntp, Int64, func(r Row) (any, bool) {
 		s, ok := r["offset"].(string)
@@ -259,7 +348,9 @@ func (m *Model) addSystem() {
 	})
 
 	dns := keyFns{"address": keyField("address")}
-	m.both("/system/dns/servers/server[address]", "address", tDNSSrv, dns, String, str("address"))
+	dnsList := serverList{res: "ip/dns", field: "servers", what: "DNS settings", dynamic: "dynamic-servers", check: checkDNSServer}
+	m.both("/system/dns/servers/server[address]", "address", tDNSSrv, dns, String, str("address"), planned(dnsList.add))
+	m.addEntry("/system/dns/servers/server[address]", dns, dnsList.remove)
 	m.add("/system/dns/servers/server[address]/state/port", tDNSSrv, dns, Uint32, constant(uint64(53)))
 
 	users := keyFns{"username": keyField("name")}

@@ -221,8 +221,13 @@ func (m *Model) addInterfaces() {
 	const base = "/interfaces/interface[name]"
 
 	for _, c := range []string{"config", "state"} {
-		m.add(base+"/"+c+"/name", tIface, ifKeys, String, str("name"))
-		m.add(base+"/"+c+"/type", tIface, ifKeys, String, ifType, withIdentity("iana-if-type"))
+		var wName, wType []opt
+		if c == "config" {
+			wName = []opt{planned(planVLAN("name"))}
+			wType = []opt{planned(planVLAN("type"))}
+		}
+		m.add(base+"/"+c+"/name", tIface, ifKeys, String, str("name"), wName...)
+		m.add(base+"/"+c+"/type", tIface, ifKeys, String, ifType, append(wType, withIdentity("iana-if-type"))...)
 		m.add(base+"/"+c+"/description", tIface, ifKeys, String, str("comment"), writable(setString("comment")))
 		m.add(base+"/"+c+"/enabled", tIface, ifKeys, Bool, notBool("disabled"), writable(setEnabled))
 	}
@@ -283,9 +288,17 @@ func (m *Model) addInterfaces() {
 	})
 
 	// VLAN interfaces (read-only). A RouterOS VLAN interface is a routed VLAN.
+	// parent-interface is not in OpenConfig: it names the interface the VLAN is on.
 	for _, c := range []string{"config", "state"} {
-		m.add(base+"/routed-vlan/"+c+"/vlan", tVLAN, ifKeys, Uint32, uintField("vlan-id"))
+		var wVLAN, wParent []opt
+		if c == "config" {
+			wVLAN = []opt{planned(planVLAN("vlan"))}
+			wParent = []opt{planned(planVLAN("parent"))}
+		}
+		m.add(base+"/routed-vlan/"+c+"/vlan", tVLAN, ifKeys, Uint32, uintField("vlan-id"), wVLAN...)
+		m.add(base+"/routed-vlan/"+c+"/parent-interface", tVLAN, ifKeys, String, str("interface"), wParent...)
 	}
+	m.addEntry(base, ifKeys, delInterface)
 
 	// RouterOS has no sub-interfaces here; every address and neighbour sits on index 0.
 	sub := func(ipField string) map[string]func(Row) (string, bool) {
@@ -298,7 +311,8 @@ func (m *Model) addInterfaces() {
 	for _, v := range []struct {
 		proto string
 		table *Table
-	}{{"ipv4", tAddr4}, {"ipv6", tAddr6}} {
+		fam   ipFamily
+	}{{"ipv4", tAddr4, fam4}, {"ipv6", tAddr6, fam6}} {
 		keys := sub("address")
 		root := base + "/subinterfaces/subinterface[index]/" + v.proto + "/addresses/address[ip]"
 		for _, c := range []string{"config", "state"} {
@@ -308,9 +322,15 @@ func (m *Model) addInterfaces() {
 				}
 				return staticOnly(addrPart("address", prefixLen))
 			}
-			m.add(root+"/"+c+"/ip", v.table, keys, String, get(false))
-			m.add(root+"/"+c+"/prefix-length", v.table, keys, Uint32, get(true))
+			var wIP, wLen []opt
+			if c == "config" {
+				wIP = []opt{planned(v.fam.planAddr("ip"))}
+				wLen = []opt{planned(v.fam.planAddr("len"))}
+			}
+			m.add(root+"/"+c+"/ip", v.table, keys, String, get(false), wIP...)
+			m.add(root+"/"+c+"/prefix-length", v.table, keys, Uint32, get(true), wLen...)
 		}
+		m.addEntry(root, keys, v.fam.delAddr)
 	}
 	for _, v := range []struct {
 		proto string

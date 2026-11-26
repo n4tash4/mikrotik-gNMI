@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -32,7 +33,12 @@ type fakeDevice struct {
 	// commands counts Command calls by "<command> <numbers>"; their rows come
 	// from data under the same key.
 	commands map[string]int
+	// addrs are the addresses the guard protects; addrsErr makes the lookup fail.
+	addrs    []netip.Addr
+	addrsErr error
 }
+
+func (f *fakeDevice) Addrs(context.Context) ([]netip.Addr, error) { return f.addrs, f.addrsErr }
 
 func (f *fakeDevice) Command(_ context.Context, command string, args map[string]any) ([]Row, error) {
 	f.mu.Lock()

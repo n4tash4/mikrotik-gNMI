@@ -2,7 +2,7 @@
 
 A gNMI server for RouterOS. One agent runs in a [RouterOS container](https://help.mikrotik.com/docs/display/ROS/Container) and answers for many devices. It serves gNMI over TLS and translates each request into calls to the REST API of the device the request names.
 
-It covers the parts of OpenConfig that map directly onto RouterOS. Anything that needs a complicated translation between the two (bridge VLANs, spanning tree, firewall) is left out for now.
+It covers the parts of OpenConfig that map directly onto RouterOS. Anything that needs a complicated translation between the two (firewall, for example) is left out for now. Bridge VLANs and spanning tree are read-only.
 
 ## What it exposes
 
@@ -15,8 +15,8 @@ Read-only unless the last column says otherwise.
 | `/system/memory/state` (physical, used, free) | `system/resource` | |
 | `/system/cpus/cpu[index]` (`ALL` and one entry per core: total, hardware-interrupt) | `system/resource`, `system/resource/cpu` | |
 | `/system/mount-points/mount-point[name]` (flash and mounted disks: size, available, utilized, read-only) | `system/resource`, `disk` | |
-| `/system/ntp` (enabled, servers, stratum and offset of the synchronised server) | `system/ntp/client` | `config/enabled` |
-| `/system/dns/servers` | `ip/dns` | |
+| `/system/ntp` (enabled, servers, stratum and offset of the synchronised server) | `system/ntp/client` | `config/enabled`; `servers/server[address]` create and delete |
+| `/system/dns/servers` | `ip/dns` | `server[address]` create and delete |
 | `/system/dns/host-entries/host-entry[hostname]` (ipv4-address, ipv6-address, alias) | `ip/dns/static` | yes, including create and delete |
 | `/system/logging/remote-servers/remote-server[host]` (host, remote-port, source-address) | `system/logging/action`, `system/logging` | |
 | `/system/aaa/authentication/users/user` (username, role) | `user` | |
@@ -25,14 +25,14 @@ Read-only unless the last column says otherwise.
 | `/interfaces/interface` (name, type, description, enabled, mtu, admin-status, oper-status, counters, last-change, interface-transitions) | `interface`, `interface/ethernet`, `system/clock` | `description`, `enabled`, `mtu` |
 | `.../ethernet` (mac-address, auto-negotiate, port-speed, duplex-mode, error counters, aggregate-id) | `interface/ethernet`, `interface/bonding` | |
 | `.../aggregation` (lag-type, min-links, member) | `interface/bonding` | |
-| `.../routed-vlan/state/vlan` | `interface/vlan` | |
-| `.../subinterfaces/subinterface[index=0]/ipv4`, `ipv6` (addresses, neighbors) | `ip/address`, `ipv6/address`, `ip/arp`, `ipv6/neighbor` | |
+| `.../routed-vlan` (vlan, and `parent-interface`, which is not in OpenConfig) | `interface/vlan` | create and delete of VLAN interfaces |
+| `.../subinterfaces/subinterface[index=0]/ipv4`, `ipv6` (addresses, neighbors) | `ip/address`, `ipv6/address`, `ip/arp`, `ipv6/neighbor` | address `config/ip` and `config/prefix-length`, create and delete |
 | `/lldp/interfaces/interface[name]/neighbors/neighbor[id]` | `ip/neighbor` | |
 | `/network-instances/network-instance[name]` (type, description, interfaces). VRFs are `L3VRF`, bridges are `L2VSI` | `ip/vrf`, `interface/bridge`, `interface/bridge/port` | |
 | `.../network-instance[name=<bridge>]/vlans/vlan[vlan-id]` (vlan-id, status, members/member[interface]) | `interface/bridge`, `interface/bridge/vlan` | |
 | `/interfaces/interface[name]/ethernet/switched-vlan/state`, `.../aggregation/switched-vlan/state` (interface-mode, native-vlan, access-vlan, trunk-vlans) | `interface/bridge/port`, `interface/bridge/vlan`, `interface` | |
 | `/stp` (global enabled-protocol, `rstp/state` bridge leaves, `rstp/interfaces/interface[name]/state` per port) | `interface/bridge`, `interface/bridge/port`, `interface/bridge/monitor` | |
-| `.../protocols/protocol[identifier=STATIC][name=STATIC]/static-routes` | `ip/route`, `ipv6/route` | |
+| `.../protocols/protocol[identifier=STATIC][name=STATIC]/static-routes` | `ip/route`, `ipv6/route` | next hops create and delete, `static/config/description` |
 | `.../protocols/protocol[identifier=BGP][name=BGP]/bgp` (global as and router-id, neighbour state) | `routing/bgp/connection`, `routing/bgp/session` | |
 | `/certificates/certificate[name]/state` (custom tree: name, common-name, subject-alt-names, issuer, not-before, not-after, days-remaining, expired, fingerprint, trusted, private-key, key-type, key-size, ca) | `certificate`, `system/clock` | |
 | `.../afts` (ipv4-unicast, ipv6-unicast, next-hop-groups, next-hops) | `ip/route`, `ipv6/route` | |
@@ -47,8 +47,10 @@ A resource the device does not have, such as a package that is not installed, re
 - **Get**, with any path in the table, a parent container, or `/` for everything. List keys filter (`interface[name=ether1]`), and a missing key or `*` selects every entry. `type` CONFIG or STATE limits the result to `config` or `state` leaves. The agent fetches the REST resources a Get needs in parallel, six at a time.
 - **Set**. The agent checks every operation in the request before it writes anything, then applies the deletes, then the replaces and updates, in request order. Writes to the same RouterOS record go out as one call. RouterOS has no transaction across calls, so a failure while writing is not rolled back.
   - **Replace is handled as update.** Leaves the request leaves out are not removed or reset. A replace of a DNS leaf-list does replace the list, because that is the leaf's value.
-  - **Delete** works on a whole DNS host entry and on its `ipv4-address`, `ipv6-address` and `alias` leaf-lists. Deleting something that does not exist succeeds and changes nothing, as gNMI requires. Any other delete is refused with `InvalidArgument`.
+  - **Create** of a list entry is a Set of its leaves. An address needs `config/ip` and `config/prefix-length`; a VLAN interface needs `config/name`, `config/type`, `routed-vlan/config/vlan` and `routed-vlan/config/parent-interface`; a static next hop needs `config/next-hop` or `interface-ref/config/interface`. The leaves of one entry can come in any order in one request, and an entry is checked as a whole after every update is planned. A request that gives only some of the required leaves of a new entry is refused. Setting an entry to what it already is changes nothing.
+  - **Delete** works on a whole DNS host entry and on its `ipv4-address`, `ipv6-address` and `alias` leaf-lists, on an NTP or DNS `server[address]`, on an `address[ip]`, on a VLAN `interface[name]`, on a static `next-hop[index]` and on a whole `static[prefix]`. A delete and a create of the same entry in one request work, because deletes are planned first. Deleting something that does not exist succeeds and changes nothing, as gNMI requires. Any other delete is refused with `InvalidArgument`.
   - Wildcards are not allowed in a Set path, and every list key is required.
+  - Changes that could cut the agent off from the device are refused; see [Safety guards](#safety-guards).
 - **Subscribe**, in ONCE, POLL and STREAM mode. STREAM supports SAMPLE, TARGET_DEFINED (which samples) and ON_CHANGE. Each sample is a set of REST calls, so `sample_interval` and `heartbeat_interval` must be at least 5 seconds. The default `sample_interval` is 10 seconds.
   - **ON_CHANGE is sampled, not pushed.** RouterOS REST cannot push changes, so the agent samples the subscribed paths every `GNMI_ONCHANGE_INTERVAL` (default 10 seconds) and compares each leaf with the last value it sent. It sends all current values first, then `sync_response`, then only leaves whose value changed, and a `delete` for each path that was present and is gone. A change that reverts between two samples is not seen. Counters and uptime-like leaves change on every sample, so subscribe to state leaves such as `oper-status` rather than `counters`. `sample_interval` is ignored for ON_CHANGE. ON_CHANGE in a ONCE or POLL subscription is refused with `InvalidArgument`.
   - **A keyed path that matches nothing is an empty set** in an ON_CHANGE or `suppress_redundant` subscription. The stream stays open, and the entry is sent as an update when it appears. A SAMPLE subscription without `suppress_redundant` ends the stream with `NotFound`, as before.
@@ -88,7 +90,7 @@ Every other System RPC returns `Unimplemented`.
 - `config/mtu` is the configured MTU. `state/mtu` is `actual-mtu`.
 - The counters in `interface` leave out a counter that is zero, and those read as 0. The counters in `interface/ethernet` depend on the switch chip, so an ethernet counter appears only when the port reports it. `in-unicast-pkts` is `rx-unicast` where the chip has it, otherwise received packets minus broadcast and multicast.
 - `ethernet` `port-speed` and `duplex-mode` are the configured values, which RouterOS has only when auto-negotiation is off. With auto-negotiation on, only `auto-negotiate` is reported. Negotiated speed is not reported.
-- A VLAN interface reports its VLAN ID in `routed-vlan`. Its parent interface has no OpenConfig leaf and is left out.
+- A VLAN interface reports its VLAN ID in `routed-vlan`, and its parent in `routed-vlan/config|state/parent-interface`, a leaf that is not in the OpenConfig YANG.
 - `aggregation` `lag-type` is `LACP` for `802.3ad` and `STATIC` for every other bonding mode. Each member port reports its bond in `ethernet/state/aggregate-id`.
 - `boot-time` and BGP `last-established` are the agent's clock minus the device's uptime, rounded to a second.
 - Mount point sizes are in megabytes of 10^6 bytes, as `openconfig-system` defines them.
@@ -98,12 +100,51 @@ Every other System RPC returns `Unimplemented`.
 - `/lldp` lists every neighbour in `ip/neighbor`, whether MNDP, LLDP or CDP found it. OpenConfig has only an LLDP model. The neighbour `id` is its MAC address. `system-description` is the neighbour's own description, or its platform, board and version.
 - The RouterOS VRF `main` is the network instance `default`. Other VRFs are `L3VRF` instances.
 - Protocols are named `protocol[identifier=STATIC][name=STATIC]` and `protocol[identifier=BGP][name=BGP]`, and appear only where they are used.
-- A static route's next-hop `index` is its RouterOS id. A blackhole route has next hop `DROP`, and a route through an interface has `LOCAL_LINK` with the interface in `interface-ref`. `preference` is the RouterOS distance.
+- A static route's next-hop `index` is the index in its comment marker (see [Static route writes](#static-route-writes)), otherwise its RouterOS id without `*`. A blackhole route has next hop `DROP`, and a route through an interface has `LOCAL_LINK` with the interface in `interface-ref`. `preference` is the RouterOS distance.
 - BGP neighbours come from sessions, joined to their connection for description and VRF. A connection with one remote address and no session is `IDLE`. A connection with a remote address range is a listener, not a neighbour. `prefixes/received` is RouterOS `prefix-count`, reported under the session's address family (see [BGP address families](#bgp-address-families)).
 - The forwarding table (`afts`) is simplified. Each active route has a next-hop group whose id is the route's RouterOS id, with one next hop per gateway. Inactive routes are left out. `origin-protocol` is set for BGP, static, connected, OSPF and RIP routes, and left out for others such as DHCP.
 - Static DNS: a host entry collects the enabled A and AAAA records of a name, and CNAME records pointing at it as aliases. Setting a leaf-list makes the records match it: missing records are added, extra ones removed. Disabled records, dynamic records, regexp records and other types are not read or changed.
 
 - Addresses RouterOS assigned itself (`dynamic`, for example from DHCP) are reported under `state` only. They have no `config/ip` or `config/prefix-length`, because they are not configuration.
+
+### Safety guards
+
+The agent manages the device over the network, so some changes would cut it off. The model asks the device client for the protected addresses once per Set, and only when a guarded change is planned:
+
+- the addresses the target name resolves to, and
+- the address the device sees the agent at. The agent finds it with a UDP "dial" to the target that sends no packet. It is a best effort and is left out when the system cannot tell.
+
+If the lookup fails, the guarded change is refused. The guards are checked while planning, so a refused Set changes nothing.
+
+- An address create, prefix-length change or delete is refused when the address is a protected address, or when its subnet (old or new prefix length) contains one. The connected route of that subnet can be the way the device and the agent reach each other, even when the target name resolves to an address on another interface.
+- A VLAN interface delete is refused when any address on it is refused by the rule above.
+- A static route create or delete in the `main` table is refused when its prefix contains a protected address. A default route always contains it, so default routes in `main` cannot be changed through the agent. This is conservative. Routes in other VRFs are not checked, because the agent's traffic does not use them.
+
+NTP and DNS server lists have no guard: the agent uses neither the device's resolver nor its clock.
+
+Dynamic addresses cannot be changed or deleted. Only VLAN interfaces can be deleted; deleting any other type is refused.
+
+### Server lists
+
+`/system/ntp/servers/server[address]` and `/system/dns/servers/server[address]` edit the comma list `servers` of `system/ntp/client` and `ip/dns`. Setting `config/address` adds the address at the end if it is not already there. Deleting the entry removes it, and deleting one that is not there succeeds. Several edits in one request go out as one `set` call. NTP accepts an IP address or a host name; DNS accepts only IP addresses. A DNS server in `dynamic-servers` (learned, for example, from DHCP) is listed but cannot be deleted. `dynamic-servers` is never written.
+
+### Address and VLAN interface writes
+
+Addresses are only on `subinterface[index=0]`, and the interface must exist. A new address needs both `config/ip` and `config/prefix-length`. Setting a different `prefix-length` on an existing static address changes it in place.
+
+A RouterOS VLAN interface is a top-level `interface` of type `l2vlan`, with its VLAN ID and parent under `routed-vlan`. This keeps one RouterOS object at one path; the OpenConfig shape of a tagged subinterface on the parent would need an invented name and would show the same object twice. A new VLAN interface needs all four leaves (`config/name`, `config/type` set to `l2vlan`, `routed-vlan/config/vlan` from 1 to 4094, `routed-vlan/config/parent-interface` naming an existing interface). An existing VLAN interface keeps its VLAN ID and parent: setting other values is refused, so delete it and create it again. `description`, `enabled` and `mtu` of a new VLAN interface are set in a later request. Addresses on a VLAN interface created in the same request are allowed.
+
+### Static route writes
+
+RouterOS numbers routes itself, and OpenConfig keys a next hop by an index the client chooses. The agent stores the index in the route's comment as a leading marker, `[nh=<index>]`, followed by the description if there is one. The comment is the only free-form field on a route, and it survives export and backup. On read, a comment that starts with the marker gives the index and the rest is the description; any other comment is the description and the index is the RouterOS id without `*`. A marker anywhere else in a comment is not read.
+
+- The index is 1 to 32 letters, digits, `-` or `_`, and must be unique among the static routes of the same prefix and table, including the ids of unmarked routes.
+- `config/next-hop` is an address of the prefix's family or `DROP` (a blackhole). `interface-ref/config/interface` adds `%<interface>` to the gateway, or is the whole gateway when there is no address. `config/preference` is the distance, 1 to 255.
+- The network instance `default` is the `main` table; any other name must be an existing VRF and is written as `routing-table`.
+- An existing next hop is never changed. The same values change nothing; other values are refused with a message to delete it and create it again.
+- `static[prefix]/config/description` sets the description of every static route of the prefix and keeps each marker. A description cannot start with `[nh=` on an unmarked route.
+- Deleting `next-hop[index]` removes that route. Deleting `static[prefix]` removes every static route of that prefix in the table.
+- Only static routes that are not dynamic are read or changed.
 
 ### Link flaps
 

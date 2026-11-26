@@ -12,6 +12,7 @@ package model
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -35,6 +36,9 @@ type Device interface {
 	Remove(ctx context.Context, resource, id string) error
 	// Command runs a console command such as "interface/bridge/monitor".
 	Command(ctx context.Context, command string, args map[string]any) ([]Row, error)
+	// Addrs lists the addresses a Set must not cut off: the ones the device is
+	// reached at and the one it sees the agent at. It fails when it cannot tell.
+	Addrs(ctx context.Context) ([]netip.Addr, error)
 }
 
 // Kind is the YANG type of a leaf value.
@@ -298,6 +302,26 @@ type cache struct {
 	mu     sync.Mutex
 	raw    map[string][]Row
 	loaded map[*Table][]Row
+
+	guardOnce sync.Once
+	guarded   []netip.Addr
+	guardErr  error
+}
+
+// protected returns the addresses a change must not cut, asked once per Set.
+// An error means the guard cannot be checked, and the change is refused.
+func (c *cache) protected() ([]netip.Addr, error) {
+	c.guardOnce.Do(func() {
+		addrs, err := c.dev.Addrs(c.ctx)
+		if err != nil {
+			c.guardErr = fmt.Errorf("cannot tell which addresses must stay reachable, so the change is refused: %v", err)
+			return
+		}
+		for _, a := range addrs {
+			c.guarded = append(c.guarded, a.Unmap())
+		}
+	})
+	return c.guarded, c.guardErr
 }
 
 func newCache(ctx context.Context, dev Device) *cache {
@@ -556,6 +580,12 @@ func (m *Model) Set(ctx context.Context, dev Device, deletes []*pb.Path, ops []S
 		if err := m.planUpdate(v, op); err != nil {
 			return err
 		}
+	}
+	if err := v.finish(); err != nil {
+		if _, ok := status.FromError(err); ok {
+			return err
+		}
+		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	return v.apply(ctx, dev)
 }

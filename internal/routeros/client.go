@@ -115,12 +115,59 @@ func (f *Fleet) Client(target, user, pass string) (*Client, error) {
 	return &Client{
 		base: "https://" + net.JoinHostPort(host, f.Port) + "/rest",
 		user: user, pass: pass, http: f.hc,
+		host: host, port: f.Port, lookup: f.Lookup, allow: f.allowed,
 	}, nil
 }
 
 type Client struct {
 	base, user, pass string
 	http             *http.Client
+	host, port       string
+	lookup           func(ctx context.Context, host string) ([]netip.Addr, error)
+	allow            func(netip.Addr) bool
+}
+
+// Addrs returns the addresses the device is reached at, and the address it
+// sees the agent at. The source is a best effort: it comes from a UDP "dial"
+// that sends no packet, and is left out when the system cannot say.
+func (c *Client) Addrs(ctx context.Context) ([]netip.Addr, error) {
+	if c.lookup == nil {
+		return nil, errors.New("no resolver for the device name")
+	}
+	ips, err := c.lookup(ctx, c.host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no addresses for %s", c.host)
+	}
+	out := make([]netip.Addr, 0, len(ips)+1)
+	for _, ip := range ips {
+		out = append(out, ip.Unmap())
+	}
+	if src, ok := c.Source(ctx, out[0]); ok {
+		out = append(out, src)
+	}
+	return out, nil
+}
+
+// Source returns the local address the system uses to reach dst.
+func (c *Client) Source(ctx context.Context, dst netip.Addr) (netip.Addr, bool) {
+	if c.allow != nil && !c.allow(dst) {
+		return netip.Addr{}, false
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "udp", net.JoinHostPort(dst.String(), c.port))
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	defer conn.Close()
+	ua, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	a, ok := netip.AddrFromSlice(ua.IP)
+	return a.Unmap(), ok && !a.IsUnspecified()
 }
 
 // Row is one RouterOS record. Values are strings, as the REST API returns them.

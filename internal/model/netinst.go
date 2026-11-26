@@ -146,7 +146,14 @@ var tStatic = &Table{Needs: []string{"ip/route", "ipv6/route"}, Load: func(f Fet
 			continue
 		}
 		r["proto"] = "STATIC"
-		r["nh-index"] = strings.TrimPrefix(str2(r, ".id"), "*")
+		r["nh-index"] = routeIndex(r)
+		if _, rest, ok := parseMarker(str2(r, "comment")); ok {
+			if rest == "" {
+				delete(r, "comment")
+			} else {
+				r["comment"] = rest
+			}
+		}
 		gws := gateways(r)
 		_, blackhole := r["blackhole"]
 		switch {
@@ -399,13 +406,14 @@ func (m *Model) addNetworkInstances() {
 	sk := protoKey(keyFns{"static.prefix": keyField("dst-address"), "next-hop.index": keyField("nh-index")})
 	const static = proto + "/static-routes/static[prefix]"
 	m.both(static, "prefix", tStatic, sk, String, str("dst-address"))
-	m.both(static, "description", tStatic, sk, String, str("comment"))
+	m.both(static, "description", tStatic, sk, String, str("comment"), planned(planRouteDescription))
 	const nh = static + "/next-hops/next-hop[index]"
-	m.both(nh, "index", tStatic, sk, String, str("nh-index"))
-	m.both(nh, "next-hop", tStatic, sk, String, func(r Row) (any, bool) { v, ok := r["nh"]; return v, ok })
-	m.both(nh, "preference", tStatic, sk, Uint32, uintField("distance"))
-	m.both(nh+"/interface-ref", "interface", tStatic, sk, String, str("nh-if"))
-
+	m.both(nh, "index", tStatic, sk, String, str("nh-index"), planned(planHop("index")))
+	m.both(nh, "next-hop", tStatic, sk, String, func(r Row) (any, bool) { v, ok := r["nh"]; return v, ok }, planned(planHop("next-hop")))
+	m.both(nh, "preference", tStatic, sk, Uint32, uintField("distance"), planned(planHop("preference")))
+	m.both(nh+"/interface-ref", "interface", tStatic, sk, String, str("nh-if"), planned(planHop("interface")))
+	m.addEntry(nh, sk, delNextHop)
+	m.addEntry(static, sk, delStatic)
 	// BGP, read-only.
 	gk := protoKey(nil)
 	const bgp = proto + "/bgp"
