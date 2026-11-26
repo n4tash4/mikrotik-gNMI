@@ -61,6 +61,10 @@ The agent needs one certificate and private key to serve gNMI. Devices need none
 
 RouterOS exports a private key only when you give a passphrase, and then encrypts it. Export the certificate, copy `.crt` and `.key` to a workstation, run `openssl pkey -in x.key -passin pass:<passphrase> -out tls.key`, upload `tls.crt` and `tls.key` to `storage/container-data/gnmi/certs/`, and delete the encrypted export from the router and the workstation. `/file set ... name=` creates missing directories. Re-export when the certificate renews, then restart the container. The certificate must name the host that clients connect to.
 
+`tls.crt` must contain the full chain, leaf first. Let's Encrypt's current hierarchy needs two intermediates (`YE1`, then the cross-signed `Root YE`) so that clients holding only an ISRG root can verify it. Export each from the router's certificate store (`...-fullchain.pem_1`, `_2`) and append them. If clients report `unable to get local issuer certificate`, the chain is incomplete.
+
+When the certificate renews, the agent keeps serving the old copy until you replace the files and restart the container.
+
 The agent has no plaintext mode. gNMI sends the password in request metadata.
 
 ## Layout
@@ -82,7 +86,7 @@ go test ./...
 ./build.sh arm32    # one architecture only
 ```
 
-The image is `FROM scratch` with one static binary. `arm64` is for the router and switches. `arm32` is `linux/arm/v5` (`GOARM=5`, soft-float) for the hAPs. Both are pure Go with `CGO_ENABLED=0`. The binary is about 12 MB.
+The image is `FROM scratch` with one static binary and a CA bundle, so the agent can verify device certificates. A scratch image has no trust store of its own. `arm64` is for the router and switches. `arm32` is `linux/arm/v5` (`GOARM=5`, soft-float) for the hAPs. Both are pure Go with `CGO_ENABLED=0`. The binary is about 12 MB.
 
 ## Try it from a workstation
 
@@ -95,6 +99,10 @@ gnmic -a gnmi.example.com:9339 -u alice -p '<password>' set --target switch1 \
 ```
 
 `alice` is a RouterOS user on `switch1`. The same name and password must work on each device you target.
+
+## DNS
+
+The agent resolves target names with the resolver you give the container (`dns=` in RouterOS). That resolver must know your device names. A wildcard DNS record makes every typo resolve to some address; the allow list then refuses it with `PermissionDenied` instead of `NotFound`.
 
 ## Network placement
 
