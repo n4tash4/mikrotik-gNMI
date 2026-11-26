@@ -33,6 +33,8 @@ type Device interface {
 	PatchItem(ctx context.Context, resource, id string, fields map[string]any) error
 	Create(ctx context.Context, resource string, fields map[string]any) (Row, error)
 	Remove(ctx context.Context, resource, id string) error
+	// Command runs a console command such as "interface/bridge/monitor".
+	Command(ctx context.Context, command string, args map[string]any) ([]Row, error)
 }
 
 // Kind is the YANG type of a leaf value.
@@ -150,6 +152,8 @@ func New() *Model {
 	m.addNetworkInstances()
 	m.addDNSHosts()
 	m.addCertificates()
+	m.addVLANs()
+	m.addSTP()
 	return m
 }
 
@@ -159,7 +163,7 @@ func Modules() []string {
 		"openconfig-system", "openconfig-platform", "openconfig-platform-fan", "openconfig-platform-psu",
 		"openconfig-interfaces", "openconfig-if-ethernet", "openconfig-if-ip", "openconfig-if-aggregate",
 		"openconfig-vlan", "openconfig-lldp", "openconfig-network-instance", "openconfig-bgp",
-		"openconfig-aft", "openconfig-local-routing", CertificateModule,
+		"openconfig-aft", "openconfig-local-routing", "openconfig-spanning-tree", CertificateModule,
 	}
 }
 
@@ -307,7 +311,12 @@ func (c *cache) fetch(res string) ([]Row, error) {
 	if ok {
 		return rows, nil
 	}
-	rows, err := c.dev.Rows(c.ctx, res)
+	var err error
+	if cmd, args, ok := monitorCall(res); ok {
+		rows, err = c.dev.Command(c.ctx, cmd, args)
+	} else {
+		rows, err = c.dev.Rows(c.ctx, res)
+	}
 	if err != nil {
 		if !routeros.IsMissing(err) {
 			return nil, err
@@ -318,6 +327,26 @@ func (c *cache) fetch(res string) ([]Row, error) {
 	c.raw[res] = rows
 	c.mu.Unlock()
 	return rows, nil
+}
+
+// monitorResource names a monitor call for Fetch: the REST command
+// "<resource>/monitor" with the records "numbers" (record ids, comma separated).
+func monitorResource(resource, numbers string) string {
+	return "monitor:" + resource + ":" + numbers
+}
+
+// monitorCall splits a name made by monitorResource into the command and its
+// arguments. "once" makes the monitor answer once and stop.
+func monitorCall(res string) (string, map[string]any, bool) {
+	rest, ok := strings.CutPrefix(res, "monitor:")
+	if !ok {
+		return "", nil, false
+	}
+	i := strings.LastIndex(rest, ":")
+	if i < 0 {
+		return "", nil, false
+	}
+	return rest[:i] + "/monitor", map[string]any{"numbers": rest[i+1:], "once": ""}, true
 }
 
 // prefetch reads resources in parallel, at most n at once.

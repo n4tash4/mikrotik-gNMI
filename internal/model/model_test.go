@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +29,24 @@ type fakeDevice struct {
 	removes []call
 	fetches map[string]int
 	fail    map[string]error
+	// commands counts Command calls by "<command> <numbers>"; their rows come
+	// from data under the same key.
+	commands map[string]int
+}
+
+func (f *fakeDevice) Command(_ context.Context, command string, args map[string]any) ([]Row, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.commands == nil {
+		f.commands = map[string]int{}
+	}
+	key := fmt.Sprintf("%s %v", command, args["numbers"])
+	f.commands[key]++
+	rows, ok := f.data[key]
+	if !ok {
+		return nil, &routeros.HTTPError{Method: "POST", Resource: command, Status: 404, Body: "not found"}
+	}
+	return rows, nil
 }
 
 func (f *fakeDevice) Rows(_ context.Context, res string) ([]Row, error) {

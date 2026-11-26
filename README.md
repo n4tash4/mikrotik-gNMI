@@ -28,7 +28,10 @@ Read-only unless the last column says otherwise.
 | `.../routed-vlan/state/vlan` | `interface/vlan` | |
 | `.../subinterfaces/subinterface[index=0]/ipv4`, `ipv6` (addresses, neighbors) | `ip/address`, `ipv6/address`, `ip/arp`, `ipv6/neighbor` | |
 | `/lldp/interfaces/interface[name]/neighbors/neighbor[id]` | `ip/neighbor` | |
-| `/network-instances/network-instance[name]` (type, description, interfaces) | `ip/vrf` | |
+| `/network-instances/network-instance[name]` (type, description, interfaces). VRFs are `L3VRF`, bridges are `L2VSI` | `ip/vrf`, `interface/bridge`, `interface/bridge/port` | |
+| `.../network-instance[name=<bridge>]/vlans/vlan[vlan-id]` (vlan-id, status, members/member[interface]) | `interface/bridge`, `interface/bridge/vlan` | |
+| `/interfaces/interface[name]/ethernet/switched-vlan/state`, `.../aggregation/switched-vlan/state` (interface-mode, native-vlan, access-vlan, trunk-vlans) | `interface/bridge/port`, `interface/bridge/vlan`, `interface` | |
+| `/stp` (global enabled-protocol, `rstp/state` bridge leaves, `rstp/interfaces/interface[name]/state` per port) | `interface/bridge`, `interface/bridge/port`, `interface/bridge/monitor` | |
 | `.../protocols/protocol[identifier=STATIC][name=STATIC]/static-routes` | `ip/route`, `ipv6/route` | |
 | `.../protocols/protocol[identifier=BGP][name=BGP]/bgp` (global as and router-id, neighbour state) | `routing/bgp/connection`, `routing/bgp/session` | |
 | `/certificates/certificate[name]/state` (custom tree: name, common-name, subject-alt-names, issuer, not-before, not-after, days-remaining, expired, fingerprint, trusted, private-key, key-type, key-size, ca) | `certificate`, `system/clock` | |
@@ -125,6 +128,18 @@ A session's address family is what both ends announce (`local.afi` and `remote.a
 - `ca` is true when RouterOS sets `authority`, or when the key usage has `key-cert-sign`. RouterOS leaves `authority` false on imported intermediate certificates.
 - `key-size` is a string, because RouterOS gives a curve name such as `secp384r1` for EC keys. `subject-alt-names` keeps RouterOS's `DNS:` and `IP:` prefixes.
 
+### Bridge VLANs
+Read-only. Each RouterOS bridge is a network instance of type `L2VSI`, named after the bridge. A bridge named `default`, or named like a VRF, is left out so the VRF or the default instance keeps the name.
+- A bridge with `vlan-filtering=no` is listed with its ports under `interfaces/interface`, but has no `vlans` list and its ports have no `switched-vlan` leaves, because RouterOS ignores VLAN tags there. The default instance has no VLAN table.
+- On a filtering bridge, `vlans/vlan[vlan-id]` has one entry per id in the `vlan-ids` of the enabled `interface/bridge/vlan` rows (`20-25,30` is expanded to single ids; ids outside 1 to 4094 are dropped). `state/status` is always `ACTIVE`. `members/member[interface]` lists every port named in `tagged`, `untagged`, `current-tagged` or `current-untagged`, including dynamic (MVRP) membership and the bridge itself when it is named. A disabled VLAN row is ignored.
+- The YANG list `members/member` has no key. A gNMI path needs one to tell entries apart, so the agent adds `interface` as a key: `member[interface=ether2]/state/interface`. The YANG shows `member/state/interface`, without the `interface-ref` container some other implementations use.
+- `switched-vlan/state` is listed for Ethernet ports (`ethernet/`) and bonds (`aggregation/`) that belong to a filtering bridge. Other port types (wifi, veth) have no such container in OpenConfig and are not listed. A port is in TRUNK mode when it is tagged in at least one VLAN or has `frame-types=admit-only-vlan-tagged`, otherwise ACCESS. TRUNK: `trunk-vlans` holds the tagged ids as `N` or `N..M` strings (the YANG type is a union of an id and a range, and the agent always sends strings), and `native-vlan` is the `pvid` when the port is untagged in that VLAN or its `frame-types` admit untagged frames. ACCESS: `access-vlan` is the `pvid`.
+### Spanning tree
+Read-only, from RouterOS RSTP. OpenConfig has one tree for the device, so it is a summary of all bridges.
+- `/stp/global/state/enabled-protocol` has `RSTP` if an enabled bridge has `protocol-mode=rstp`, and `MSTP` for `mstp`. Disabled bridges are ignored. Legacy `stp` and `none` are not listed.
+- `/stp/rstp/interfaces/interface[name]/state` has one entry per port of an enabled RSTP bridge (the name is the interface, which is unique across bridges): `name`, `cost` (the in-use `actual-path-cost`), `port-priority`, `port-num`, `role`, `port-state`, `designated-cost`, `designated-bridge-priority` and `-address`, `designated-port-priority` and `-num`, `forward-transisitions` (spelled as in the YANG), and `counters/bpdu-sent` and `bpdu-received`. Ports of `mstp` and `none` bridges are not listed. `role` is ROOT, DESIGNATED, ALTERNATE or BACKUP and is left out for a port that has no role (disabled or inactive). `port-state` is DISABLED for a disabled or inactive port, otherwise FORWARDING, LEARNING or BLOCKING from the `forwarding` and `learning` flags. The YANG has no `edge-port`, `link-type` or per-port topology-change leaves, so those are not provided.
+- `/stp/rstp/state` (`bridge-priority`, `max-age`, `forwarding-delay`, `hold-count`, `bridge-address`, `designated-root-priority`, `designated-root-address`, `root-port`, `root-cost`) is listed **only when exactly one enabled bridge runs RSTP**. With several, any one value would be a guess, so all of them are left out. Devices with extra bridges for containers or loopbacks therefore show only the per-port data. `hello-time`, `hold-time`, `topology-changes` and `last-topology-change` are not provided: RouterOS has no hello-time setting and prints the time of the last change as a duration, which would drift between samples.
+- The port list of RouterOS already carries the monitor state, so port role and state are read live. Only the bridge-level root data needs `interface/bridge/monitor`. The monitor is a POST that costs the device more than a read, so the agent keeps its answer for `GNMI_MONITOR_TTL` (default 30 seconds) per device and caller. The caller's user name and a hash of the password are part of the key, so one user's answer never goes to another, and identical requests at the same moment share one call. With this, `/stp/rstp/state` can lag the device by up to 30 seconds. Set `GNMI_MONITOR_TTL=0` to turn the cache off.
 To expose another leaf, add it in `internal/model`. Each leaf names its table, how its list keys come from a row, how its value is read, and for a writable leaf how a new value turns into RouterOS changes.
 
 ## How a request is handled
@@ -170,6 +185,7 @@ All settings are environment variables.
 | `ROUTEROS_CA_FILE` | no | PEM file with extra CA certificates for device certificates, for example a staging CA. The system roots stay trusted. |
 | `GNMI_LISTEN` | no | Listen address. Default `:9339`. |
 | `GNMI_ONCHANGE_INTERVAL` | no | How often an ON_CHANGE subscription samples the device, as a Go duration such as `30s`. Default `10s`. A value below `5s` stops the agent at start. |
+| `GNMI_MONITOR_TTL` | no | How long the answer of a RouterOS `monitor` command (bridge root data under `/stp/rstp/state`) is reused for the same device and caller. Default `30s`. `0` turns the cache off. |
 | `TLS_CERT`, `TLS_KEY` | no | PEM files for the gNMI server, or patterns with `*` such as `/le/fullchain*.pem`. Defaults `/certs/tls.crt` and `/certs/tls.key`. |
 | `TLS_RELOAD_SECONDS` | no | How often to look for a newer certificate. Default `60`. |
 

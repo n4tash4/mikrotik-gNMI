@@ -39,6 +39,14 @@ func (u Update) TypedValue(enc pb.Encoding) (*pb.TypedValue, error) {
 				if module != "" {
 					v = module + ":" + n
 				}
+			case []string:
+				if module != "" {
+					q := make([]string, len(n))
+					for i, e := range n {
+						q[i] = module + ":" + e
+					}
+					v = q
+				}
 			}
 		}
 		b, err := json.Marshal(v)

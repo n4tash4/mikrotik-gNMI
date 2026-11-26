@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	pb "github.com/openconfig/gnmi/proto/gnmi"
@@ -33,10 +34,17 @@ type Server struct {
 	// OnChangeInterval is how often an ON_CHANGE subscription samples the
 	// device. RouterOS REST cannot push changes, so the agent compares samples.
 	OnChangeInterval time.Duration
+	// MonitorTTL is how long a monitor answer (spanning tree state) is reused
+	// for the same caller and device. Zero turns the cache off. Set it before
+	// the first request.
+	MonitorTTL time.Duration
+
+	monitorOnce  sync.Once
+	monitorCache *monitorCache
 }
 
 func New(f *routeros.Fleet) *Server {
-	return &Server{fleet: f, model: model.New(), MinSampleInterval: 5 * time.Second, OnChangeInterval: 10 * time.Second}
+	return &Server{fleet: f, model: model.New(), MinSampleInterval: 5 * time.Second, OnChangeInterval: 10 * time.Second, MonitorTTL: 30 * time.Second}
 }
 
 // Capabilities does not touch a device, so it needs no credentials.
@@ -56,7 +64,7 @@ func (s *Server) Capabilities(context.Context, *pb.CapabilityRequest) (*pb.Capab
 // Fleet returns the devices the server answers for.
 func (s *Server) Fleet() *routeros.Fleet { return s.fleet }
 
-func (s *Server) client(ctx context.Context, prefix *pb.Path) (*routeros.Client, error) {
+func (s *Server) client(ctx context.Context, prefix *pb.Path) (model.Device, error) {
 	md, _ := metadata.FromIncomingContext(ctx)
 	user, pass := first(md, "username"), first(md, "password")
 	if user == "" {
@@ -69,7 +77,8 @@ func (s *Server) client(ctx context.Context, prefix *pb.Path) (*routeros.Client,
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	return c, nil
+	s.monitorOnce.Do(func() { s.monitorCache = newMonitorCache(s.MonitorTTL) })
+	return &cachedDevice{Device: c, cache: s.monitorCache, target: prefix.GetTarget(), user: user, pass: pass}, nil
 }
 
 func checkEncoding(e pb.Encoding) error {
@@ -97,7 +106,7 @@ func (s *Server) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, 
 }
 
 // notification reads paths from the device and packs the values.
-func (s *Server) notification(ctx context.Context, ros *routeros.Client, prefix *pb.Path, paths []*pb.Path, typ pb.GetRequest_DataType, enc pb.Encoding) (*pb.Notification, error) {
+func (s *Server) notification(ctx context.Context, ros model.Device, prefix *pb.Path, paths []*pb.Path, typ pb.GetRequest_DataType, enc pb.Encoding) (*pb.Notification, error) {
 	ups, err := s.sample(ctx, ros, paths, typ)
 	if err != nil {
 		return nil, err
@@ -106,7 +115,7 @@ func (s *Server) notification(ctx context.Context, ros *routeros.Client, prefix 
 }
 
 // sample reads the values at paths from the device.
-func (s *Server) sample(ctx context.Context, ros *routeros.Client, paths []*pb.Path, typ pb.GetRequest_DataType) ([]model.Update, error) {
+func (s *Server) sample(ctx context.Context, ros model.Device, paths []*pb.Path, typ pb.GetRequest_DataType) ([]model.Update, error) {
 	ups, err := s.model.Get(ctx, ros, paths, typ)
 	if err != nil {
 		return nil, toStatus(err)

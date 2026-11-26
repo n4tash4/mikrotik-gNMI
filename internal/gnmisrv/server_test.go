@@ -73,6 +73,7 @@ type device struct {
 	rawPaths []string
 	writes   []string       // "METHOD /path body"
 	rows     map[string]any // replaces fixtures for a resource while set
+	monitors []string       // "user path body" for each POST to a .../monitor command
 }
 
 func (d *device) set(res string, v any) {
@@ -114,6 +115,20 @@ func start(t *testing.T, allow string) env {
 		defer dev.mu.Unlock()
 		res := strings.TrimPrefix(r.URL.Path, "/rest/")
 		dev.rawPaths = append(dev.rawPaths, r.URL.EscapedPath())
+		if r.Method == http.MethodPost && strings.HasSuffix(res, "/monitor") {
+			b, _ := io.ReadAll(r.Body)
+			dev.monitors = append(dev.monitors, u+" "+res+" "+strings.TrimSpace(string(b)))
+			v, ok := fixtures["monitor:"+res]
+			if o, has := dev.rows["monitor:"+res]; has {
+				v, ok = o, true
+			}
+			if !ok {
+				http.Error(w, "no such command or directory", http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(v)
+			return
+		}
 		if r.Method != http.MethodGet {
 			b, _ := io.ReadAll(r.Body)
 			dev.writes = append(dev.writes, r.Method+" "+r.URL.Path+" "+strings.TrimSpace(string(b)))

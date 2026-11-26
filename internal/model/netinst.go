@@ -23,7 +23,11 @@ func niName(s string) string {
 	return s
 }
 
-var tVRF = &Table{Needs: []string{"ip/vrf"}, Load: func(f Fetch) ([]Row, error) {
+// niNeeds are the resources the instance list reads: VRFs, and bridges with
+// their ports.
+var niNeeds = []string{"ip/vrf", "interface/bridge", "interface/bridge/port"}
+
+var tVRF = &Table{Needs: niNeeds, Load: func(f Fetch) ([]Row, error) {
 	vrfs, err := f("ip/vrf")
 	if err != nil {
 		return nil, err
@@ -37,16 +41,35 @@ var tVRF = &Table{Needs: []string{"ip/vrf"}, Load: func(f Fetch) ([]Row, error) 
 		r := Row{"ni": name, "type": "L3VRF", "comment": v["comment"], "interfaces": v["interfaces"]}
 		out = append(out, r)
 	}
+	bridges, err := instanceBridges(f)
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range bridges {
+		out = append(out, Row{"ni": b["name"], "type": "L2VSI", "comment": b["comment"]})
+	}
 	return out, nil
 }}
 
-var tVRFIf = &Table{Needs: []string{"ip/vrf"}, Load: func(f Fetch) ([]Row, error) {
+var tVRFIf = &Table{Needs: niNeeds, Load: func(f Fetch) ([]Row, error) {
 	rows, err := tVRF.Load(f)
+	if err != nil {
+		return nil, err
+	}
+	ports, err := f("interface/bridge/port")
 	if err != nil {
 		return nil, err
 	}
 	var out []Row
 	for _, r := range rows {
+		if r["type"] == "L2VSI" {
+			for _, p := range ports {
+				if str2(p, "bridge") == r["ni"] && str2(p, "interface") != "" {
+					out = append(out, Row{"ni": r["ni"], "if": p["interface"]})
+				}
+			}
+			continue
+		}
 		s, _ := r["interfaces"].(string)
 		for _, i := range splitComma(s) {
 			if i != "all" {

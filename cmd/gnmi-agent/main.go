@@ -92,6 +92,13 @@ func main() {
 		}
 		gnmi.OnChangeInterval = d
 	}
+	if v := os.Getenv("GNMI_MONITOR_TTL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			log.Fatal("GNMI_MONITOR_TTL must be a duration of zero or more, for example 30s; 0 turns the cache off")
+		}
+		gnmi.MonitorTTL = d
+	}
 	audits := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	gs := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(&tls.Config{
