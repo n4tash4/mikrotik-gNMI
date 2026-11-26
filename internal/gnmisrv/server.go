@@ -30,10 +30,13 @@ type Server struct {
 	// MinSampleInterval is the shortest sample_interval a stream may ask for.
 	// Each sample is a set of REST calls to the device.
 	MinSampleInterval time.Duration
+	// OnChangeInterval is how often an ON_CHANGE subscription samples the
+	// device. RouterOS REST cannot push changes, so the agent compares samples.
+	OnChangeInterval time.Duration
 }
 
 func New(f *routeros.Fleet) *Server {
-	return &Server{fleet: f, model: model.New(), MinSampleInterval: 5 * time.Second}
+	return &Server{fleet: f, model: model.New(), MinSampleInterval: 5 * time.Second, OnChangeInterval: 10 * time.Second}
 }
 
 // Capabilities does not touch a device, so it needs no credentials.
@@ -95,13 +98,28 @@ func (s *Server) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, 
 
 // notification reads paths from the device and packs the values.
 func (s *Server) notification(ctx context.Context, ros *routeros.Client, prefix *pb.Path, paths []*pb.Path, typ pb.GetRequest_DataType, enc pb.Encoding) (*pb.Notification, error) {
+	ups, err := s.sample(ctx, ros, paths, typ)
+	if err != nil {
+		return nil, err
+	}
+	return pack(prefix, ups, nil, enc)
+}
+
+// sample reads the values at paths from the device.
+func (s *Server) sample(ctx context.Context, ros *routeros.Client, paths []*pb.Path, typ pb.GetRequest_DataType) ([]model.Update, error) {
 	ups, err := s.model.Get(ctx, ros, paths, typ)
 	if err != nil {
 		return nil, toStatus(err)
 	}
+	return ups, nil
+}
+
+// pack builds a notification from values and deleted paths.
+func pack(prefix *pb.Path, ups []model.Update, deletes []*pb.Path, enc pb.Encoding) (*pb.Notification, error) {
 	n := &pb.Notification{
 		Timestamp: time.Now().UnixNano(),
 		Prefix:    &pb.Path{Target: prefix.GetTarget(), Origin: prefix.GetOrigin()},
+		Delete:    deletes,
 	}
 	for _, u := range ups {
 		tv, err := u.TypedValue(enc)

@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"log"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
+	"github.com/n4tash4/mikrotik-gNMI/internal/audit"
 	"github.com/n4tash4/mikrotik-gNMI/internal/gnmisrv"
 	"github.com/n4tash4/mikrotik-gNMI/internal/gnoisrv"
 	"github.com/n4tash4/mikrotik-gNMI/internal/routeros"
@@ -82,11 +84,24 @@ func main() {
 		fleet.Roots = pool
 	}
 
-	gs := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
-		GetCertificate: certs.GetCertificate,
-		MinVersion:     tls.VersionTLS12,
-	})))
-	pb.RegisterGNMIServer(gs, gnmisrv.New(fleet))
+	gnmi := gnmisrv.New(fleet)
+	if v := os.Getenv("GNMI_ONCHANGE_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < gnmi.MinSampleInterval {
+			log.Fatalf("GNMI_ONCHANGE_INTERVAL must be a duration of at least %s, for example 10s", gnmi.MinSampleInterval)
+		}
+		gnmi.OnChangeInterval = d
+	}
+	audits := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	gs := grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(&tls.Config{
+			GetCertificate: certs.GetCertificate,
+			MinVersion:     tls.VersionTLS12,
+		})),
+		grpc.ChainUnaryInterceptor(audit.Unary(audits)),
+		grpc.ChainStreamInterceptor(audit.Stream(audits)),
+	)
+	pb.RegisterGNMIServer(gs, gnmi)
 	system.RegisterSystemServer(gs, &gnoisrv.Server{
 		Dial: func(target, user, pass string) (gnoisrv.Device, error) {
 			c, err := fleet.Client(target, user, pass)

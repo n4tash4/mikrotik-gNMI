@@ -45,7 +45,13 @@ A resource the device does not have, such as a package that is not installed, re
   - **Replace is handled as update.** Leaves the request leaves out are not removed or reset. A replace of a DNS leaf-list does replace the list, because that is the leaf's value.
   - **Delete** works on a whole DNS host entry and on its `ipv4-address`, `ipv6-address` and `alias` leaf-lists. Deleting something that does not exist succeeds and changes nothing, as gNMI requires. Any other delete is refused with `InvalidArgument`.
   - Wildcards are not allowed in a Set path, and every list key is required.
-- **Subscribe**, in ONCE, POLL and STREAM mode. STREAM supports SAMPLE (and TARGET_DEFINED, which samples). ON_CHANGE is refused, because the REST API cannot push changes. Each sample is a set of REST calls, so `sample_interval` must be at least 5 seconds. The default is 10 seconds.
+- **Subscribe**, in ONCE, POLL and STREAM mode. STREAM supports SAMPLE, TARGET_DEFINED (which samples) and ON_CHANGE. Each sample is a set of REST calls, so `sample_interval` and `heartbeat_interval` must be at least 5 seconds. The default `sample_interval` is 10 seconds.
+  - **ON_CHANGE is sampled, not pushed.** RouterOS REST cannot push changes, so the agent samples the subscribed paths every `GNMI_ONCHANGE_INTERVAL` (default 10 seconds) and compares each leaf with the last value it sent. It sends all current values first, then `sync_response`, then only leaves whose value changed, and a `delete` for each path that was present and is gone. A change that reverts between two samples is not seen. Counters and uptime-like leaves change on every sample, so subscribe to state leaves such as `oper-status` rather than `counters`. `sample_interval` is ignored for ON_CHANGE. ON_CHANGE in a ONCE or POLL subscription is refused with `InvalidArgument`.
+  - **A keyed path that matches nothing is an empty set** in an ON_CHANGE or `suppress_redundant` subscription. The stream stays open, and the entry is sent as an update when it appears. A SAMPLE subscription without `suppress_redundant` ends the stream with `NotFound`, as before.
+  - **`suppress_redundant`** makes a SAMPLE or TARGET_DEFINED subscription behave the same way: unchanged leaves are not resent.
+  - **`heartbeat_interval`**, when set, resends every current value of that subscription at that period even if nothing changed.
+  - **`updates_only`** skips the initial values. The agent still takes a first sample so that later changes are detected.
+  - An error while sampling ends the stream.
 
 Encodings: JSON_IETF, JSON and PROTO. JSON_IETF follows RFC 7951: 64-bit integers and decimal64 values are strings, and identities carry their module (`"iana-if-type:ethernetCsmacd"`). PROTO sends decimal64 and ieeefloat32 values as `double_val` and leaf-lists as `leaflist_val`.
 
@@ -137,8 +143,23 @@ All settings are environment variables.
 | `TARGET_PORT` | no | REST port. Default `443`. |
 | `ROUTEROS_CA_FILE` | no | PEM file with extra CA certificates for device certificates, for example a staging CA. The system roots stay trusted. |
 | `GNMI_LISTEN` | no | Listen address. Default `:9339`. |
+| `GNMI_ONCHANGE_INTERVAL` | no | How often an ON_CHANGE subscription samples the device, as a Go duration such as `30s`. Default `10s`. A value below `5s` stops the agent at start. |
 | `TLS_CERT`, `TLS_KEY` | no | PEM files for the gNMI server, or patterns with `*` such as `/le/fullchain*.pem`. Defaults `/certs/tls.crt` and `/certs/tls.key`. |
 | `TLS_RELOAD_SECONDS` | no | How often to look for a newer certificate. Default `60`. |
+
+## Audit log
+The agent writes one line to standard output for every gNMI and gNOI call when it finishes, in `log/slog` text form:
+
+```
+time=... level=INFO msg=request user=alice peer=203.0.113.5:51234 target=switch1 rpc=/gnmi.gNMI/Set ops=update:/system/config/hostname code=OK duration=41ms
+```
+
+- `user` is the `username` metadata, empty when absent. `target` is `Prefix.Target` for gNMI and the `target` metadata for gNOI. `rpc` is the full method name. `code` is the gRPC status code name.
+- `ops` lists the operations with their paths: `get:<path>`, `delete:<path>`, `replace:<path>`, `update:<path>`, and `subscribe:<mode>:<path>` (for STREAM, `<mode>` is `STREAM/<subscription mode>`). gNOI calls log no `ops`.
+- A Subscribe also logs a `msg=start` line when its first message arrives, because a stream can last for days. The `msg=request` line follows when it ends.
+- The log never contains the password, an `Update` value or a gNOI argument. Paths and other client-supplied text are quoted by slog, so a client cannot add lines.
+- Failed attempts are logged too, including calls with missing credentials. A call that is refused by the allow list or rejected by the device shows its `code`.
+- The log goes to standard output only. Collect it with the container's log driver or the RouterOS container `logging=yes`.
 
 ## TLS for the agent
 
@@ -166,6 +187,7 @@ RouterOS exports a private key only when you give a passphrase, and then encrypt
 | Path | Purpose |
 |---|---|
 | `cmd/gnmi-agent` | `main`: reads env, loads the TLS key pair, starts the server. |
+| `internal/audit` | gRPC interceptors that write the audit log. |
 | `internal/gnmisrv` | gNMI service, Subscribe, credential pass-through, error mapping. |
 | `internal/model` | The OpenConfig to RouterOS mapping, path matching, value conversion and Set planning. |
 | `internal/gnoisrv` | gNOI System: Ping, Traceroute, Time and Reboot. |

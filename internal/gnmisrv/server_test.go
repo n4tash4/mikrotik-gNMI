@@ -30,6 +30,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/n4tash4/mikrotik-gNMI/internal/model"
 	"github.com/n4tash4/mikrotik-gNMI/internal/routeros"
 )
 
@@ -70,7 +71,17 @@ var fixtures = map[string]any{
 type device struct {
 	mu       sync.Mutex
 	rawPaths []string
-	writes   []string // "METHOD /path body"
+	writes   []string       // "METHOD /path body"
+	rows     map[string]any // replaces fixtures for a resource while set
+}
+
+func (d *device) set(res string, v any) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.rows == nil {
+		d.rows = map[string]any{}
+	}
+	d.rows[res] = v
 }
 
 type env struct {
@@ -110,6 +121,9 @@ func start(t *testing.T, allow string) env {
 			return
 		}
 		v, ok := fixtures[res]
+		if o, has := dev.rows[res]; has {
+			v, ok = o, true
+		}
 		if !ok {
 			http.Error(w, "no such command or directory", http.StatusBadRequest)
 			return
@@ -417,7 +431,10 @@ func TestSubscribeRefusals(t *testing.T) {
 	e := start(t, "127.0.0.0/8")
 	ctx := as("alice", "pw")
 	cases := map[string]*pb.SubscriptionList{
-		"on change": {Prefix: host("switch1"), Mode: pb.SubscriptionList_STREAM, Subscription: []*pb.Subscription{ifaceSub(pb.SubscriptionMode_ON_CHANGE, 0)}},
+		"on change once": {Prefix: host("switch1"), Mode: pb.SubscriptionList_ONCE, Subscription: []*pb.Subscription{ifaceSub(pb.SubscriptionMode_ON_CHANGE, 0)}},
+		"on change poll": {Prefix: host("switch1"), Mode: pb.SubscriptionList_POLL, Subscription: []*pb.Subscription{ifaceSub(pb.SubscriptionMode_ON_CHANGE, 0)}},
+		"heartbeat too fast": {Prefix: host("switch1"), Mode: pb.SubscriptionList_STREAM, Subscription: []*pb.Subscription{
+			{Path: p("system", "state", "hostname"), Mode: pb.SubscriptionMode_ON_CHANGE, HeartbeatInterval: uint64(time.Millisecond)}}},
 		"too fast":  {Prefix: host("switch1"), Mode: pb.SubscriptionList_STREAM, Subscription: []*pb.Subscription{ifaceSub(pb.SubscriptionMode_SAMPLE, time.Millisecond)}},
 		"empty":     {Prefix: host("switch1"), Mode: pb.SubscriptionList_ONCE},
 		"no target": {Mode: pb.SubscriptionList_ONCE, Subscription: []*pb.Subscription{ifaceSub(pb.SubscriptionMode_SAMPLE, 0)}},
@@ -432,4 +449,160 @@ func TestSubscribeRefusals(t *testing.T) {
 	st := subscribe(t, e, context.Background(), &pb.SubscriptionList{Prefix: host("switch1"), Mode: pb.SubscriptionList_ONCE, Subscription: []*pb.Subscription{ifaceSub(pb.SubscriptionMode_SAMPLE, 0)}})
 	_, err := st.Recv()
 	wantCode(t, err, codes.Unauthenticated)
+}
+
+// feed reads a stream in the background so tests can wait with a timeout.
+func feed(st pb.GNMI_SubscribeClient) chan *pb.SubscribeResponse {
+	ch := make(chan *pb.SubscribeResponse, 64)
+	go func() {
+		defer close(ch)
+		for {
+			r, err := st.Recv()
+			if err != nil {
+				return
+			}
+			ch <- r
+		}
+	}()
+	return ch
+}
+
+func next(t *testing.T, ch chan *pb.SubscribeResponse) *pb.SubscribeResponse {
+	t.Helper()
+	select {
+	case r, ok := <-ch:
+		if !ok {
+			t.Fatal("stream ended")
+		}
+		return r
+	case <-time.After(3 * time.Second):
+		t.Fatal("no message")
+	}
+	return nil
+}
+
+func quiet(t *testing.T, ch chan *pb.SubscribeResponse, d time.Duration) {
+	t.Helper()
+	select {
+	case r := <-ch:
+		t.Fatalf("unexpected message: %v", r)
+	case <-time.After(d):
+	}
+}
+
+func ifaceRows(running string, names ...string) []any {
+	out := []any{}
+	for _, n := range names {
+		out = append(out, map[string]any{".id": "*1", "name": n, "type": "ether", "running": running, "disabled": "false"})
+	}
+	return out
+}
+
+func statusSub(name string, sub *pb.Subscription) *pb.SubscriptionList {
+	sub.Path = p("interfaces", "interface[name="+name+"]", "state", "oper-status")
+	return &pb.SubscriptionList{Prefix: host("switch1"), Mode: pb.SubscriptionList_STREAM, Encoding: pb.Encoding_PROTO, Subscription: []*pb.Subscription{sub}}
+}
+
+func TestSubscribeOnChange(t *testing.T) {
+	e := start(t, "127.0.0.0/8")
+	e.server.OnChangeInterval = 30 * time.Millisecond
+	e.dev.set("interface", ifaceRows("true", "ether1"))
+	ctx, cancel := context.WithCancel(as("alice", "pw"))
+	defer cancel()
+	ch := feed(subscribe(t, e, ctx, statusSub("ether1", &pb.Subscription{Mode: pb.SubscriptionMode_ON_CHANGE})))
+	if u := next(t, ch).GetUpdate().GetUpdate(); len(u) != 1 || u[0].Val.GetStringVal() != "UP" {
+		t.Fatalf("initial: %v", u)
+	}
+	if !next(t, ch).GetSyncResponse() {
+		t.Fatal("want sync_response after the initial values")
+	}
+	quiet(t, ch, 200*time.Millisecond)
+
+	e.dev.set("interface", ifaceRows("false", "ether1"))
+	if u := next(t, ch).GetUpdate().GetUpdate(); len(u) != 1 || u[0].Val.GetStringVal() != "DOWN" {
+		t.Fatalf("change: %v", u)
+	}
+	quiet(t, ch, 200*time.Millisecond)
+
+	e.dev.set("interface", ifaceRows("false"))
+	n := next(t, ch).GetUpdate()
+	if len(n.GetUpdate()) != 0 || len(n.GetDelete()) != 1 || model.PathString(n.GetDelete()[0]) != "/interfaces/interface[name=ether1]/state/oper-status" {
+		t.Fatalf("delete: %v", n)
+	}
+	quiet(t, ch, 200*time.Millisecond)
+
+	e.dev.set("interface", ifaceRows("true", "ether1"))
+	if u := next(t, ch).GetUpdate().GetUpdate(); len(u) != 1 || u[0].Val.GetStringVal() != "UP" {
+		t.Fatalf("reappear: %v", u)
+	}
+}
+
+func TestSubscribeOnChangeEntryMissingAtStart(t *testing.T) {
+	e := start(t, "127.0.0.0/8")
+	e.server.OnChangeInterval = 30 * time.Millisecond
+	e.dev.set("interface", ifaceRows("true", "ether1"))
+	ctx, cancel := context.WithCancel(as("alice", "pw"))
+	defer cancel()
+	ch := feed(subscribe(t, e, ctx, statusSub("ether9", &pb.Subscription{Mode: pb.SubscriptionMode_ON_CHANGE})))
+	if r := next(t, ch); r.GetUpdate() != nil || !r.GetSyncResponse() {
+		t.Fatalf("want only sync_response: %v", r)
+	}
+	e.dev.set("interface", ifaceRows("true", "ether1", "ether9"))
+	if u := next(t, ch).GetUpdate().GetUpdate(); len(u) != 1 {
+		t.Fatalf("appear: %v", u)
+	}
+}
+
+func TestSubscribeOnChangeUpdatesOnly(t *testing.T) {
+	e := start(t, "127.0.0.0/8")
+	e.server.OnChangeInterval = 30 * time.Millisecond
+	e.dev.set("interface", ifaceRows("true", "ether1"))
+	ctx, cancel := context.WithCancel(as("alice", "pw"))
+	defer cancel()
+	list := statusSub("ether1", &pb.Subscription{Mode: pb.SubscriptionMode_ON_CHANGE})
+	list.UpdatesOnly = true
+	ch := feed(subscribe(t, e, ctx, list))
+	if !next(t, ch).GetSyncResponse() {
+		t.Fatal("want sync_response first")
+	}
+	quiet(t, ch, 200*time.Millisecond)
+	e.dev.set("interface", ifaceRows("false", "ether1"))
+	if u := next(t, ch).GetUpdate().GetUpdate(); len(u) != 1 || u[0].Val.GetStringVal() != "DOWN" {
+		t.Fatalf("change: %v", u)
+	}
+}
+
+func TestSubscribeHeartbeatResendsUnchanged(t *testing.T) {
+	e := start(t, "127.0.0.0/8")
+	e.server.OnChangeInterval = 30 * time.Millisecond
+	e.server.MinSampleInterval = 20 * time.Millisecond
+	e.dev.set("interface", ifaceRows("true", "ether1"))
+	ctx, cancel := context.WithCancel(as("alice", "pw"))
+	defer cancel()
+	ch := feed(subscribe(t, e, ctx, statusSub("ether1", &pb.Subscription{Mode: pb.SubscriptionMode_ON_CHANGE, HeartbeatInterval: uint64(150 * time.Millisecond)})))
+	next(t, ch)
+	next(t, ch)
+	start := time.Now()
+	r := next(t, ch)
+	if d := time.Since(start); d < 100*time.Millisecond {
+		t.Fatalf("heartbeat after %s, before its interval", d)
+	}
+	if u := r.GetUpdate().GetUpdate(); len(u) != 1 || u[0].Val.GetStringVal() != "UP" {
+		t.Fatalf("heartbeat: %v", r)
+	}
+}
+
+func TestSubscribeSuppressRedundantOnSample(t *testing.T) {
+	e := start(t, "127.0.0.0/8")
+	e.dev.set("interface", ifaceRows("true", "ether1"))
+	ctx, cancel := context.WithCancel(as("alice", "pw"))
+	defer cancel()
+	ch := feed(subscribe(t, e, ctx, statusSub("ether1", &pb.Subscription{Mode: pb.SubscriptionMode_SAMPLE, SampleInterval: uint64(30 * time.Millisecond), SuppressRedundant: true})))
+	next(t, ch)
+	next(t, ch)
+	quiet(t, ch, 250*time.Millisecond)
+	e.dev.set("interface", ifaceRows("false", "ether1"))
+	if u := next(t, ch).GetUpdate().GetUpdate(); len(u) != 1 || u[0].Val.GetStringVal() != "DOWN" {
+		t.Fatalf("change: %v", u)
+	}
 }
