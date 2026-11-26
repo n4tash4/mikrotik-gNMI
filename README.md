@@ -53,19 +53,29 @@ All settings are environment variables.
 | `TARGET_PORT` | no | REST port. Default `443`. |
 | `ROUTEROS_CA_FILE` | no | PEM file with extra CA certificates for device certificates, for example a staging CA. The system roots stay trusted. |
 | `GNMI_LISTEN` | no | Listen address. Default `:9339`. |
-| `TLS_CERT`, `TLS_KEY` | no | PEM files for the gNMI server. Defaults `/certs/tls.crt` and `/certs/tls.key`. |
+| `TLS_CERT`, `TLS_KEY` | no | PEM files for the gNMI server, or patterns with `*` such as `/le/fullchain*.pem`. Defaults `/certs/tls.crt` and `/certs/tls.key`. |
+| `TLS_RELOAD_SECONDS` | no | How often to look for a newer certificate. Default `60`. |
 
 ## TLS for the agent
 
-The agent needs one certificate and private key to serve gNMI. Devices need none for the agent, because it only verifies their public certificates. The key must be an unencrypted PEM file.
+The agent needs one certificate and private key to serve gNMI. Devices need none for the agent, because it only verifies their public certificates. The key must be an unencrypted PEM file. There is no plaintext mode, because gNMI sends the password in request metadata.
 
-RouterOS exports a private key only when you give a passphrase, and then encrypts it. Export the certificate, copy `.crt` and `.key` to a workstation, run `openssl pkey -in x.key -passin pass:<passphrase> -out tls.key`, upload `tls.crt` and `tls.key` to `storage/container-data/gnmi/certs/`, and delete the encrypted export from the router and the workstation. `/file set ... name=` creates missing directories. Re-export when the certificate renews, then restart the container. The certificate must name the host that clients connect to.
+### Automatic renewal with certbot-multidevice
 
-`tls.crt` must contain the full chain, leaf first. Let's Encrypt's current hierarchy needs two intermediates (`YE1`, then the cross-signed `Root YE`) so that clients holding only an ISRG root can verify it. Export each from the router's certificate store (`...-fullchain.pem_1`, `_2`) and append them. If clients report `unable to get local issuer certificate`, the chain is incomplete.
+If the router's certificate comes from [mikrotik-certbot-multidevice](https://github.com/n4tash4/mikrotik-certbot-multidevice), the agent can read certbot's own files and follow renewals with no extra step. certbot never overwrites a certificate. It writes `fullchainN.pem` and `privkeyN.pem` with a higher `N` into `archive/<name>/`.
 
-When the certificate renews, the agent keeps serving the old copy until you replace the files and restart the container.
+1. Mount that one lineage directory read-only into the agent container. Mount only this directory, not all of `/etc/letsencrypt`, which holds the keys of every device.
+2. Set `TLS_CERT=/le/fullchain*.pem` and `TLS_KEY=/le/privkey*.pem`.
 
-The agent has no plaintext mode. gNMI sends the password in request metadata.
+The agent serves the pair with the highest number that has both files. It looks for a newer pair every `TLS_RELOAD_SECONDS` (default 60), on the next new connection. If the newer files fail to load, it logs the error and keeps serving the current certificate. `fullchainN.pem` already holds the whole chain, which clients need.
+
+The first renewal happens about 30 days before expiry. The container log shows `tls: serving ... valid until ...` at start and after each reload.
+
+### Fixed files
+
+A pattern without `*`, `?` or `[` names one file. The agent reloads it when its modification time changes, so replacing the files in place also works. The files must contain the full chain, leaf first. Let's Encrypt's current hierarchy needs two intermediates (`YE1`, then the cross-signed `Root YE`) so that clients holding only an ISRG root can verify it. If clients report `unable to get local issuer certificate`, the chain is incomplete.
+
+RouterOS exports a private key only when you give a passphrase, and then encrypts it, so this route needs `openssl pkey -in x.key -passin pass:<passphrase> -out tls.key` on a workstation. Delete the encrypted export and the decrypted key afterwards. Prefer the certbot route above.
 
 ## Layout
 
@@ -74,6 +84,7 @@ The agent has no plaintext mode. gNMI sends the password in request metadata.
 | `cmd/gnmi-agent` | `main`: reads env, loads the TLS key pair, starts the server. |
 | `internal/gnmisrv` | gNMI service, credential pass-through, the table of exposed leaves (`paths.go`). |
 | `internal/routeros` | Target resolution, allow list, and the REST client. |
+| `internal/tlsreload` | Serves the newest certificate pair and reloads it without a restart. |
 | `rsc/` | Example RouterOS deploy script. |
 
 To expose another leaf, add a row to `leaves` in `internal/gnmisrv/paths.go`.

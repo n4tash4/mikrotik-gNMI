@@ -7,9 +7,9 @@
 # The agent holds no passwords. Callers use their own RouterOS accounts, so each
 # device needs a user whose group has: read, rest-api, api (and write for Set).
 #
-# TLS: put tls.crt and tls.key in /storage/container-data/gnmi/certs first
-# (see README, "TLS for the agent"). tls.crt must hold the whole chain: the
-# router certificate, then each intermediate that clients do not already have.
+# TLS: the agent reads the router certificate that mikrotik-certbot-multidevice
+# keeps in its archive directory, and follows each renewal (see README, "TLS for
+# the agent"). Mount only the lineage directory, read-only.
 
 /interface veth add name=veth-gnmi address=10.0.20.6/24 gateway=10.0.20.1
 /interface bridge port add bridge=bridge-containers interface=veth-gnmi
@@ -27,7 +27,9 @@
 
 /container envs add list=gnmi key=TARGET_DOMAIN value="example.com"
 /container envs add list=gnmi key=ALLOW_CIDRS value="10.0.10.0/24"
-/container mounts add list=gnmi src=/storage/container-data/gnmi/certs dst=/certs
+/container envs add list=gnmi key=TLS_CERT value="/le/fullchain*.pem"
+/container envs add list=gnmi key=TLS_KEY value="/le/privkey*.pem"
+/container mounts add list=gnmi src=/storage/container-data/certbot/letsencrypt/archive/router.example.com dst=/le mode=ro
 # dns= must be a resolver that knows your device names (the router itself here).
 /container add file=storage/gnmi-arm64.tar interface=veth-gnmi envlists=gnmi mountlists=gnmi \
     root-dir=/storage/containers/gnmi dns=10.0.20.1 hostname=gnmi logging=yes \

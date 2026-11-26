@@ -11,8 +11,10 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	pb "github.com/openconfig/gnmi/proto/gnmi"
 	"google.golang.org/grpc"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/n4tash4/mikrotik-gNMI/internal/gnmisrv"
 	"github.com/n4tash4/mikrotik-gNMI/internal/routeros"
+	"github.com/n4tash4/mikrotik-gNMI/internal/tlsreload"
 )
 
 func env(k, def string) string {
@@ -39,9 +42,17 @@ func must(k string) string {
 
 func main() {
 	listen := env("GNMI_LISTEN", ":9339")
-	cert, err := tls.LoadX509KeyPair(env("TLS_CERT", "/certs/tls.crt"), env("TLS_KEY", "/certs/tls.key"))
+	reload := 60
+	if v := os.Getenv("TLS_RELOAD_SECONDS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			log.Fatalf("TLS_RELOAD_SECONDS must be a positive number")
+		}
+		reload = n
+	}
+	certs, err := tlsreload.New(env("TLS_CERT", "/certs/tls.crt"), env("TLS_KEY", "/certs/tls.key"), time.Duration(reload)*time.Second)
 	if err != nil {
-		log.Fatalf("load TLS key pair: %v", err)
+		log.Fatalf("TLS certificate: %v", err)
 	}
 
 	var allow []netip.Prefix
@@ -70,8 +81,8 @@ func main() {
 	}
 
 	gs := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
+		GetCertificate: certs.GetCertificate,
+		MinVersion:     tls.VersionTLS12,
 	})))
 	pb.RegisterGNMIServer(gs, gnmisrv.New(fleet))
 
