@@ -1,39 +1,127 @@
-// Package routeros is a minimal client for the RouterOS REST API.
+// Package routeros calls the RouterOS REST API on a fleet of devices.
 package routeros
 
 import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"regexp"
 	"strings"
 	"time"
 )
 
-type Client struct {
-	base string
-	user string
-	pass string
-	http *http.Client
+var (
+	ErrBadTarget  = errors.New("invalid target")
+	ErrNotAllowed = errors.New("target address is not in the allow list")
+)
+
+// HTTPError is a non-2xx answer from a device.
+type HTTPError struct {
+	Method, Resource string
+	Status           int
+	Body             string
 }
 
-// New returns a client for baseURL (for example "http://10.0.20.1/rest").
-// For https URLs, insecureTLS skips certificate verification, which is only
-// reasonable for a router's own self-signed certificate on a private link.
-func New(baseURL, user, pass string, insecureTLS bool) *Client {
-	tr := &http.Transport{}
-	if insecureTLS {
-		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("routeros %s %s: HTTP %d: %s", e.Method, e.Resource, e.Status, e.Body)
+}
+
+// A single DNS label: letters, digits and inner hyphens. No dots, so a client
+// cannot step outside Domain.
+var labelRE = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+
+// Fleet turns a target name into a verified REST client.
+type Fleet struct {
+	Domain string         // appended to the target: "switch1" + "example.com"
+	Port   string         // REST port, default "443"
+	Allow  []netip.Prefix // every address the name resolves to must be inside one of these
+	Roots  *x509.CertPool // extra trust anchors; nil means the system pool
+	Lookup func(ctx context.Context, host string) ([]netip.Addr, error)
+
+	hc *http.Client
+}
+
+func (f *Fleet) init() {
+	if f.hc != nil {
+		return
 	}
+	if f.Port == "" {
+		f.Port = "443"
+	}
+	if f.Lookup == nil {
+		f.Lookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	}
+	f.hc = &http.Client{
+		Timeout: 10 * time.Second,
+		// Never follow a redirect: it could leave the allow list.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			Proxy:           nil,
+			DialContext:     f.dial,
+			TLSClientConfig: &tls.Config{RootCAs: f.Roots, MinVersion: tls.VersionTLS12},
+		},
+	}
+}
+
+// dial resolves the name itself, checks every address against the allow list,
+// then connects to the address it checked. The TLS name stays the hostname.
+func (f *Fleet) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := f.Lookup(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no addresses for %s", host)
+	}
+	for _, ip := range ips {
+		if !f.allowed(ip) {
+			return nil, fmt.Errorf("%w: %s resolves to %s", ErrNotAllowed, host, ip)
+		}
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, network, net.JoinHostPort(ips[0].Unmap().String(), port))
+}
+
+func (f *Fleet) allowed(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	for _, p := range f.Allow {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// Client returns a client for target, authenticated as user.
+func (f *Fleet) Client(target, user, pass string) (*Client, error) {
+	f.init()
+	if !labelRE.MatchString(target) {
+		return nil, fmt.Errorf("%w: %q must be a single host name without dots", ErrBadTarget, target)
+	}
+	host := target + "." + strings.Trim(f.Domain, ".")
 	return &Client{
-		base: strings.TrimRight(baseURL, "/"),
-		user: user,
-		pass: pass,
-		http: &http.Client{Transport: tr, Timeout: 10 * time.Second},
-	}
+		base: "https://" + net.JoinHostPort(host, f.Port) + "/rest",
+		user: user, pass: pass, http: f.hc,
+	}, nil
+}
+
+type Client struct {
+	base, user, pass string
+	http             *http.Client
 }
 
 // Get fetches a singleton resource such as "system/identity" as a JSON object.
@@ -75,7 +163,7 @@ func (c *Client) do(ctx context.Context, method, resource string, body, out any)
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("routeros %s %s: %s: %s", method, resource, resp.Status, strings.TrimSpace(string(data)))
+		return &HTTPError{method, resource, resp.StatusCode, strings.TrimSpace(string(data))}
 	}
 	if out != nil {
 		return json.Unmarshal(data, out)

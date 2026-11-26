@@ -1,13 +1,17 @@
-// gnmi-agent serves gNMI over TLS and proxies a few OpenConfig leaves to the
-// RouterOS REST API.
+// gnmi-agent serves gNMI over TLS. Each request names a device in
+// Prefix.Target; the agent calls that device's RouterOS REST API over HTTPS,
+// using the caller's own username and password.
 package main
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	pb "github.com/openconfig/gnmi/proto/gnmi"
@@ -35,27 +39,41 @@ func must(k string) string {
 
 func main() {
 	listen := env("GNMI_LISTEN", ":9339")
-	certFile := env("TLS_CERT", "/certs/tls.crt")
-	keyFile := env("TLS_KEY", "/certs/tls.key")
-	rosURL := must("ROUTEROS_URL")
-	rosUser := must("ROUTEROS_USER")
-	rosPass := must("ROUTEROS_PASSWORD")
-	gnmiUser := must("GNMI_USERNAME")
-	gnmiPass := must("GNMI_PASSWORD")
-	insecure := os.Getenv("ROUTEROS_INSECURE_TLS") == "1"
-
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	cert, err := tls.LoadX509KeyPair(env("TLS_CERT", "/certs/tls.crt"), env("TLS_KEY", "/certs/tls.key"))
 	if err != nil {
 		log.Fatalf("load TLS key pair: %v", err)
 	}
-	creds := credentials.NewTLS(&tls.Config{
+
+	var allow []netip.Prefix
+	for _, s := range strings.Split(must("ALLOW_CIDRS"), ",") {
+		p, err := netip.ParsePrefix(strings.TrimSpace(s))
+		if err != nil {
+			log.Fatalf("ALLOW_CIDRS: %v", err)
+		}
+		allow = append(allow, p.Masked())
+	}
+
+	fleet := &routeros.Fleet{Domain: must("TARGET_DOMAIN"), Port: env("TARGET_PORT", "443"), Allow: allow}
+	if f := os.Getenv("ROUTEROS_CA_FILE"); f != "" {
+		pem, err := os.ReadFile(f)
+		if err != nil {
+			log.Fatalf("ROUTEROS_CA_FILE: %v", err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pem) {
+			log.Fatalf("ROUTEROS_CA_FILE: no certificates found in %s", f)
+		}
+		fleet.Roots = pool
+	}
+
+	gs := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS12,
-	})
-
-	opts := append([]grpc.ServerOption{grpc.Creds(creds)}, gnmisrv.BasicAuth(gnmiUser, gnmiPass)...)
-	gs := grpc.NewServer(opts...)
-	pb.RegisterGNMIServer(gs, gnmisrv.New(routeros.New(rosURL, rosUser, rosPass, insecure)))
+	})))
+	pb.RegisterGNMIServer(gs, gnmisrv.New(fleet))
 
 	lis, err := net.Listen("tcp", listen)
 	if err != nil {
@@ -67,7 +85,7 @@ func main() {
 		<-c
 		gs.GracefulStop()
 	}()
-	log.Printf("gnmi-agent listening on %s", listen)
+	log.Printf("gnmi-agent listening on %s; targets *.%s allowed in %v", listen, fleet.Domain, allow)
 	if err := gs.Serve(lis); err != nil {
 		log.Fatal(err)
 	}

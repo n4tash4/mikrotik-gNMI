@@ -1,16 +1,20 @@
 // Package gnmisrv implements a small gNMI server that proxies a fixed set of
-// OpenConfig leaves to the RouterOS REST API.
+// OpenConfig leaves to the RouterOS REST API of the device named in the
+// request's Prefix.Target. The caller's gNMI username and password are passed
+// to the device, so the device decides what the caller may do.
 package gnmisrv
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"strings"
 	"time"
 
 	pb "github.com/openconfig/gnmi/proto/gnmi"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -22,11 +26,12 @@ const gnmiVersion = "0.10.0"
 
 type Server struct {
 	pb.UnimplementedGNMIServer
-	ros *routeros.Client
+	fleet *routeros.Fleet
 }
 
-func New(ros *routeros.Client) *Server { return &Server{ros: ros} }
+func New(f *routeros.Fleet) *Server { return &Server{fleet: f} }
 
+// Capabilities does not touch a device, so it needs no credentials.
 func (s *Server) Capabilities(context.Context, *pb.CapabilityRequest) (*pb.CapabilityResponse, error) {
 	return &pb.CapabilityResponse{
 		SupportedModels: []*pb.ModelData{
@@ -37,7 +42,28 @@ func (s *Server) Capabilities(context.Context, *pb.CapabilityRequest) (*pb.Capab
 	}, nil
 }
 
+// client builds the device client from the request's target and credentials.
+func (s *Server) client(ctx context.Context, prefix *pb.Path) (*routeros.Client, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	user, pass := first(md, "username"), first(md, "password")
+	if user == "" {
+		return nil, status.Error(codes.Unauthenticated, "username and password metadata are required")
+	}
+	if prefix.GetTarget() == "" {
+		return nil, status.Error(codes.InvalidArgument, "prefix.target (a device host name) is required")
+	}
+	c, err := s.fleet.Client(prefix.GetTarget(), user, pass)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return c, nil
+}
+
 func (s *Server) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, error) {
+	ros, err := s.client(ctx, req.GetPrefix())
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UnixNano()
 	resp := &pb.GetResponse{}
 	for _, full := range fullPaths(req.GetPrefix(), req.GetPath()) {
@@ -45,9 +71,9 @@ func (s *Server) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, 
 		if !ok {
 			return nil, status.Errorf(codes.NotFound, "path %s is not supported", pathString(full))
 		}
-		val, err := s.read(ctx, l)
+		val, err := read(ctx, ros, l)
 		if err != nil {
-			return nil, status.Error(codes.Unavailable, err.Error())
+			return nil, rosStatus(err)
 		}
 		tv, err := typed(val, req.GetEncoding())
 		if err != nil {
@@ -65,6 +91,10 @@ func (s *Server) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, 
 // Set validates every operation first, then applies them. RouterOS has no
 // transaction across REST calls, so a failure partway through is not rolled back.
 func (s *Server) Set(ctx context.Context, req *pb.SetRequest) (*pb.SetResponse, error) {
+	ros, err := s.client(ctx, req.GetPrefix())
+	if err != nil {
+		return nil, err
+	}
 	type op struct {
 		l   leaf
 		val string
@@ -101,16 +131,16 @@ func (s *Server) Set(ctx context.Context, req *pb.SetRequest) (*pb.SetResponse, 
 	}
 	resp := &pb.SetResponse{Prefix: req.GetPrefix(), Timestamp: time.Now().UnixNano()}
 	for _, o := range ops {
-		if err := s.ros.Set(ctx, o.l.resource, map[string]any{o.l.field: o.val}); err != nil {
-			return nil, status.Error(codes.Unavailable, err.Error())
+		if err := ros.Set(ctx, o.l.resource, map[string]any{o.l.field: o.val}); err != nil {
+			return nil, rosStatus(err)
 		}
 		resp.Response = append(resp.Response, o.res)
 	}
 	return resp, nil
 }
 
-func (s *Server) read(ctx context.Context, l leaf) (string, error) {
-	obj, err := s.ros.Get(ctx, l.resource)
+func read(ctx context.Context, ros *routeros.Client, l leaf) (string, error) {
+	obj, err := ros.Get(ctx, l.resource)
 	if err != nil {
 		return "", err
 	}
@@ -119,6 +149,33 @@ func (s *Server) read(ctx context.Context, l leaf) (string, error) {
 		return "", fmt.Errorf("routeros %s has no field %q", l.resource, l.field)
 	}
 	return fmt.Sprint(v), nil
+}
+
+// rosStatus maps a device or network error to a gRPC status.
+func rosStatus(err error) error {
+	var he *routeros.HTTPError
+	var dns *net.DNSError
+	switch {
+	case errors.As(err, &he):
+		switch he.Status {
+		case http.StatusUnauthorized:
+			return status.Error(codes.Unauthenticated, "the device rejected the credentials")
+		case http.StatusForbidden:
+			return status.Error(codes.PermissionDenied, he.Error())
+		case http.StatusInternalServerError:
+			// RouterOS reports a missing policy as 500, not 403: "not allowed (9)"
+			// at login (no api policy) and "not enough permissions (9)" for a write.
+			if strings.Contains(he.Body, "not allowed") || strings.Contains(he.Body, "not enough permissions") {
+				return status.Error(codes.PermissionDenied, he.Error())
+			}
+		}
+		return status.Error(codes.Unavailable, he.Error())
+	case errors.Is(err, routeros.ErrNotAllowed):
+		return status.Error(codes.PermissionDenied, err.Error())
+	case errors.As(err, &dns) && dns.IsNotFound:
+		return status.Error(codes.NotFound, "unknown target: "+err.Error())
+	}
+	return status.Error(codes.Unavailable, err.Error())
 }
 
 func typed(v string, enc pb.Encoding) (*pb.TypedValue, error) {
@@ -172,35 +229,6 @@ func fullPaths(prefix *pb.Path, ps []*pb.Path) []*pb.Path {
 
 func pathRelativeTo(prefix, full *pb.Path) *pb.Path {
 	return &pb.Path{Elem: full.GetElem()[len(prefix.GetElem()):]}
-}
-
-// BasicAuth returns unary and stream interceptors that require the gNMI
-// "username" and "password" metadata keys to match.
-func BasicAuth(user, pass string) []grpc.ServerOption {
-	check := func(ctx context.Context) error {
-		md, _ := metadata.FromIncomingContext(ctx)
-		u, p := first(md, "username"), first(md, "password")
-		okU := subtle.ConstantTimeCompare([]byte(u), []byte(user))
-		okP := subtle.ConstantTimeCompare([]byte(p), []byte(pass))
-		if okU&okP != 1 {
-			return status.Error(codes.Unauthenticated, "invalid credentials")
-		}
-		return nil
-	}
-	return []grpc.ServerOption{
-		grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
-			if err := check(ctx); err != nil {
-				return nil, err
-			}
-			return h(ctx, req)
-		}),
-		grpc.ChainStreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
-			if err := check(ss.Context()); err != nil {
-				return err
-			}
-			return h(srv, ss)
-		}),
-	}
 }
 
 func first(md metadata.MD, k string) string {
