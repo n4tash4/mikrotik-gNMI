@@ -216,7 +216,7 @@ var tBGP = &Table{Needs: []string{"routing/bgp/connection", "routing/bgp/session
 			}
 		}
 		r := Row{"addr": addr, "peer-as": s["remote.as"], "local-as": s["local.as"], "local-addr": s["local.address"],
-			"router-id": s["local.id"], "prefixes": s["prefix-count"], "uptime": s["uptime"], "ni": "default", "enabled": "true"}
+			"router-id": s["local.id"], "prefixes": s["prefix-count"], "afi-safi": afiSafi(s), "uptime": s["uptime"], "ni": "default", "enabled": "true"}
 		if e, _ := rosBool(s, "established"); e {
 			r["state"] = "ESTABLISHED"
 		} else {
@@ -246,6 +246,48 @@ var tBGP = &Table{Needs: []string{"routing/bgp/connection", "routing/bgp/session
 		}
 		out = append(out, Row{"addr": addr, "peer-as": c["remote.as"], "local-as": c["as"], "state": "IDLE",
 			"description": c["comment"], "ni": niName(str2(c, "routing-table")), "enabled": enabled})
+	}
+	return out, nil
+}}
+
+// afiSafi names the one address family a session carries. A session's family
+// is what both ends announce. Only exactly "ip" and exactly "ipv6" map to an
+// OpenConfig name; anything else (both families, vpnv4, l2vpn, nothing
+// announced) gets no name, because a wrong one is worse than none.
+func afiSafi(s Row) string {
+	remote := map[string]bool{}
+	for _, a := range splitComma(str2(s, "remote.afi")) {
+		remote[a] = true
+	}
+	var both []string
+	for _, a := range splitComma(str2(s, "local.afi")) {
+		if remote[a] {
+			both = append(both, a)
+		}
+	}
+	if len(both) != 1 {
+		return ""
+	}
+	switch both[0] {
+	case "ip":
+		return "IPV4_UNICAST"
+	case "ipv6":
+		return "IPV6_UNICAST"
+	}
+	return ""
+}
+
+// tBGPAFI has the sessions that have an address family name.
+var tBGPAFI = &Table{Needs: tBGP.Needs, Load: func(f Fetch) ([]Row, error) {
+	rows, err := tBGP.Load(f)
+	if err != nil {
+		return nil, err
+	}
+	var out []Row
+	for _, r := range rows {
+		if str2(r, "afi-safi") != "" {
+			out = append(out, r)
+		}
 	}
 	return out, nil
 }}
@@ -374,10 +416,10 @@ func (m *Model) addNetworkInstances() {
 		return uint64(m.Now().Add(-d).Truncate(time.Second).UnixNano()), true
 	})
 	m.add(nb+"/transport/state/local-address", tBGP, nk, String, str("local-addr"))
-	ak := withBGP(protoKey(keyFns{"neighbor.neighbor-address": keyField("addr"), "afi-safi.afi-safi-name": keyConst("IPV4_UNICAST")}))
+	ak := withBGP(protoKey(keyFns{"neighbor.neighbor-address": keyField("addr"), "afi-safi.afi-safi-name": keyField("afi-safi")}))
 	const af = nb + "/afi-safis/afi-safi[afi-safi-name]/state"
-	m.add(af+"/afi-safi-name", tBGP, ak, String, constant("IPV4_UNICAST"), withIdentity(bgpTypes))
-	m.add(af+"/prefixes/received", tBGP, ak, Uint32, func(r Row) (any, bool) {
+	m.add(af+"/afi-safi-name", tBGPAFI, ak, String, str("afi-safi"), withIdentity(bgpTypes))
+	m.add(af+"/prefixes/received", tBGPAFI, ak, Uint32, func(r Row) (any, bool) {
 		if r["state"] != "ESTABLISHED" {
 			return nil, false
 		}

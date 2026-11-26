@@ -2,7 +2,7 @@
 
 A gNMI server for RouterOS. One agent runs in a [RouterOS container](https://help.mikrotik.com/docs/display/ROS/Container) and answers for many devices. It serves gNMI over TLS and translates each request into calls to the REST API of the device the request names.
 
-It covers the parts of OpenConfig that map directly onto RouterOS. Anything that needs a complicated translation between the two (VLANs, bridges, routing, firewall) is left out for now.
+It covers the parts of OpenConfig that map directly onto RouterOS. Anything that needs a complicated translation between the two (bridge VLANs, spanning tree, firewall) is left out for now.
 
 ## What it exposes
 
@@ -22,7 +22,7 @@ Read-only unless the last column says otherwise.
 | `/system/aaa/authentication/users/user` (username, role) | `user` | |
 | `/components/component[name=chassis]` (description, model-name, mfg-name, part-no, serial-no, firmware-version, software-version) | `system/resource`, `system/routerboard` | |
 | `/components/component[name]` for sensors, fans and power supplies | `system/health` | |
-| `/interfaces/interface` (name, type, description, enabled, mtu, admin-status, oper-status, counters) | `interface`, `interface/ethernet` | `description`, `enabled`, `mtu` |
+| `/interfaces/interface` (name, type, description, enabled, mtu, admin-status, oper-status, counters, last-change, interface-transitions) | `interface`, `interface/ethernet`, `system/clock` | `description`, `enabled`, `mtu` |
 | `.../ethernet` (mac-address, auto-negotiate, port-speed, duplex-mode, error counters, aggregate-id) | `interface/ethernet`, `interface/bonding` | |
 | `.../aggregation` (lag-type, min-links, member) | `interface/bonding` | |
 | `.../routed-vlan/state/vlan` | `interface/vlan` | |
@@ -31,6 +31,7 @@ Read-only unless the last column says otherwise.
 | `/network-instances/network-instance[name]` (type, description, interfaces) | `ip/vrf` | |
 | `.../protocols/protocol[identifier=STATIC][name=STATIC]/static-routes` | `ip/route`, `ipv6/route` | |
 | `.../protocols/protocol[identifier=BGP][name=BGP]/bgp` (global as and router-id, neighbour state) | `routing/bgp/connection`, `routing/bgp/session` | |
+| `/certificates/certificate[name]/state` (custom tree: name, common-name, subject-alt-names, issuer, not-before, not-after, days-remaining, expired, fingerprint, trusted, private-key, key-type, key-size, ca) | `certificate`, `system/clock` | |
 | `.../afts` (ipv4-unicast, ipv6-unicast, next-hop-groups, next-hops) | `ip/route`, `ipv6/route` | |
 
 A resource the device does not have, such as a package that is not installed, reads as empty. A root Get still answers.
@@ -79,7 +80,7 @@ Every other System RPC returns `Unimplemented`.
 ### How values are mapped
 
 - RouterOS has no subinterfaces in the OpenConfig sense. Every address and neighbour is reported on `subinterface[index=0]` of the interface it is configured on, including VLAN interfaces.
-- `type` maps the RouterOS interface type to an `iana-if-type` identity (`ether` is `ethernetCsmacd`, `vlan` is `l2vlan`, `wifi` is `ieee80211`, `bonding` is `ieee8023adLag`). Unknown types are `other`.
+- `type` maps the RouterOS interface type to an `iana-if-type` identity (`ether` is `ethernetCsmacd`, `vlan` is `l2vlan`, `wifi` and `cap` are `ieee80211`, `bond` is `ieee8023adLag`). Unknown types are `other`; see [Interface types](#interface-types).
 - `oper-status` is `UP` when the interface is running and not disabled. `admin-status` follows `disabled`.
 - `config/mtu` is the configured MTU. `state/mtu` is `actual-mtu`.
 - The counters in `interface` leave out a counter that is zero, and those read as 0. The counters in `interface/ethernet` depend on the switch chip, so an ethernet counter appears only when the port reports it. `in-unicast-pkts` is `rx-unicast` where the chip has it, otherwise received packets minus broadcast and multicast.
@@ -95,9 +96,34 @@ Every other System RPC returns `Unimplemented`.
 - The RouterOS VRF `main` is the network instance `default`. Other VRFs are `L3VRF` instances.
 - Protocols are named `protocol[identifier=STATIC][name=STATIC]` and `protocol[identifier=BGP][name=BGP]`, and appear only where they are used.
 - A static route's next-hop `index` is its RouterOS id. A blackhole route has next hop `DROP`, and a route through an interface has `LOCAL_LINK` with the interface in `interface-ref`. `preference` is the RouterOS distance.
-- BGP neighbours come from sessions, joined to their connection for description and VRF. A connection with one remote address and no session is `IDLE`. A connection with a remote address range is a listener, not a neighbour. `prefixes/received` is RouterOS `prefix-count`, reported under `IPV4_UNICAST` for every address family.
+- BGP neighbours come from sessions, joined to their connection for description and VRF. A connection with one remote address and no session is `IDLE`. A connection with a remote address range is a listener, not a neighbour. `prefixes/received` is RouterOS `prefix-count`, reported under the session's address family (see [BGP address families](#bgp-address-families)).
 - The forwarding table (`afts`) is simplified. Each active route has a next-hop group whose id is the route's RouterOS id, with one next hop per gateway. Inactive routes are left out. `origin-protocol` is set for BGP, static, connected, OSPF and RIP routes, and left out for others such as DHCP.
 - Static DNS: a host entry collects the enabled A and AAAA records of a name, and CNAME records pointing at it as aliases. Setting a leaf-list makes the records match it: missing records are added, extra ones removed. Disabled records, dynamic records, regexp records and other types are not read or changed.
+
+- Addresses RouterOS assigned itself (`dynamic`, for example from DHCP) are reported under `state` only. They have no `config/ip` or `config/prefix-length`, because they are not configuration.
+
+### Link flaps
+
+- `state/last-change` is the later of RouterOS `last-link-up-time` and `last-link-down-time`, in nanoseconds since the Unix epoch. RouterOS prints these in the device's local time, so the agent applies `gmt-offset` from `system/clock`. The leaf is left out when the interface has neither time or the device has no clock row.
+- `state/counters/interface-transitions` counts changes to or from UP, so a flap from UP to DOWN and back counts 2 (this is the `openconfig-interfaces` definition). RouterOS has only `link-downs`, which counts the DOWN half. The agent reports `2 * link-downs`, plus 1 while the interface is running and not disabled. Every down follows an up, and the up still in effect has no down yet. This is derived, not read from the device, and it assumes the first up after boot counts as a change. The counter resets at reboot, as RouterOS does. `carrier-transitions` and `link-transitions` are not provided.
+
+### Interface types
+
+Mapped, beyond the types in the list above: `veth`, `vrrp` and `vxlan` are `propVirtual`, `lte` is `wwanPP`, `ovpn`, `l2tp`, `sstp` and `pptp` (`-in` and `-out`) are `ppp`, and `gre`, `gre6`, `ipip`, `eoip` and `wireguard` are `tunnel`. These types stay `other` because `iana-if-type` has no clearly fitting identity or they are untested: every RouterOS type not named in this section, for example `vpls`, `6to4`, `mesh`, `pwr-line`, `traffic-gen`. On the tested devices (a router, a switch with bonds, an access point) every interface has a mapped type and none reads `other`. Before this mapping, `bond` (the type name RouterOS 7 uses), `cap` and `veth` read `other`.
+
+### BGP address families
+
+A session's address family is what both ends announce (`local.afi` and `remote.afi`). If exactly `ip` is common, the neighbour has an `IPV4_UNICAST` entry. If exactly `ipv6` is common, it has `IPV6_UNICAST`. In every other case the neighbour has no `afi-safi` entry and no `prefixes/received`: both families on one session, `vpnv4`, `l2vpn`, and a session that announces nothing. RouterOS has one `prefix-count` per session, so it cannot be split per family, and a wrong family is worse than none. An idle neighbour (configured, no session) has none either.
+
+### Certificate inventory
+
+`/certificates` is not an OpenConfig model, because OpenConfig has no certificate inventory, and gNSI certz is for rotation, not listing. It is a small custom tree with one list, `certificate[name]`, and `state` leaves only. `Capabilities` lists it as `mikrotik-certificate-inventory`, organization `mikrotik-gNMI`, so a client can tell it apart.
+
+- `not-before` and `not-after` are nanoseconds since the epoch. RouterOS prints them without a zone, and the agent reads them in the device's `gmt-offset`. This could not be told apart from UTC on the tested devices, which were at offset 0 when checked, so a device with another offset is the case to watch. Both are left out when the device has no clock row.
+- `days-remaining` is the whole days from the agent's clock to `not-after`, rounded down, so it is negative once expired. `expired` is derived from `not-after` the same way, and falls back to the RouterOS `expired` flag when there is no date.
+- `private-key` says only whether the device holds a private key for the certificate. Key material is never read or returned.
+- `ca` is true when RouterOS sets `authority`, or when the key usage has `key-cert-sign`. RouterOS leaves `authority` false on imported intermediate certificates.
+- `key-size` is a string, because RouterOS gives a curve name such as `secp384r1` for EC keys. `subject-alt-names` keeps RouterOS's `DNS:` and `IP:` prefixes.
 
 To expose another leaf, add it in `internal/model`. Each leaf names its table, how its list keys come from a row, how its value is read, and for a writable leaf how a new value turns into RouterOS changes.
 

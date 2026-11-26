@@ -43,7 +43,7 @@ func New(f *routeros.Fleet) *Server {
 func (s *Server) Capabilities(context.Context, *pb.CapabilityRequest) (*pb.CapabilityResponse, error) {
 	var models []*pb.ModelData
 	for _, name := range model.Modules() {
-		models = append(models, &pb.ModelData{Name: name, Organization: "OpenConfig working group"})
+		models = append(models, &pb.ModelData{Name: name, Organization: model.Organization(name)})
 	}
 	return &pb.CapabilityResponse{
 		SupportedModels:    models,

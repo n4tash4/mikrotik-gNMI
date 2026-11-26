@@ -149,6 +149,7 @@ func New() *Model {
 	m.addLLDP()
 	m.addNetworkInstances()
 	m.addDNSHosts()
+	m.addCertificates()
 	return m
 }
 
@@ -158,7 +159,7 @@ func Modules() []string {
 		"openconfig-system", "openconfig-platform", "openconfig-platform-fan", "openconfig-platform-psu",
 		"openconfig-interfaces", "openconfig-if-ethernet", "openconfig-if-ip", "openconfig-if-aggregate",
 		"openconfig-vlan", "openconfig-lldp", "openconfig-network-instance", "openconfig-bgp",
-		"openconfig-aft", "openconfig-local-routing",
+		"openconfig-aft", "openconfig-local-routing", CertificateModule,
 	}
 }
 

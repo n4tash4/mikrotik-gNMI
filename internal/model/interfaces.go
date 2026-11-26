@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -15,7 +16,63 @@ var (
 	tBond  = &Table{Resource: "interface/bonding"}
 	tSlave = &Table{Resource: "interface/bonding", Expand: bondMembers}
 	tVLAN  = &Table{Resource: "interface/vlan"}
+
+	// tIfaceTimes is tIface joined with the clock, so that the times RouterOS
+	// prints in local time can be turned into absolute ones. Without a clock
+	// row the "link-change" field is left out.
+	tIfaceTimes = &Table{Needs: []string{"interface", "system/clock"}, Load: func(f Fetch) ([]Row, error) {
+		rows, err := f("interface")
+		if err != nil {
+			return nil, err
+		}
+		clock, err := f("system/clock")
+		if err != nil {
+			return nil, err
+		}
+		var out []Row
+		for _, r := range rows {
+			c := copyRow(r)
+			var latest time.Time
+			for _, field := range []string{"last-link-up-time", "last-link-down-time"} {
+				if t, ok := deviceTime(clock, str2(r, field)); ok && t.After(latest) {
+					latest = t
+				}
+			}
+			if !latest.IsZero() {
+				c["link-change"] = uint64(latest.UnixNano())
+			}
+			out = append(out, c)
+		}
+		return out, nil
+	}}
 )
+
+// deviceTime reads a RouterOS date and time such as "2026-11-26 18:28:23".
+// RouterOS prints it in the device's local time, so it needs the offset from
+// system/clock ("+02:00"). It reports false when either is missing or odd.
+func deviceTime(clock []Row, s string) (time.Time, bool) {
+	if len(clock) == 0 || s == "" {
+		return time.Time{}, false
+	}
+	off := str2(clock[0], "gmt-offset")
+	if len(off) != 6 || (off[0] != '+' && off[0] != '-') || off[3] != ':' {
+		return time.Time{}, false
+	}
+	h, err1 := strconv.Atoi(off[1:3])
+	m, err2 := strconv.Atoi(off[4:6])
+	if err1 != nil || err2 != nil {
+		return time.Time{}, false
+	}
+	secs := h*3600 + m*60
+	if off[0] == '-' {
+		secs = -secs
+	}
+	t, err := time.ParseInLocation("2006-01-02 15:04:05", s, time.FixedZone("", secs))
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
 
 // bondMembers gives one row per member port of a bond.
 func bondMembers(r Row) []Row {
@@ -44,9 +101,23 @@ var ianaType = map[string]string{
 	"bridge":    "bridge",
 	"vlan":      "l2vlan",
 	"bonding":   "ieee8023adLag",
+	"bond":      "ieee8023adLag",
 	"loopback":  "softwareLoopback",
 	"wifi":      "ieee80211",
 	"wlan":      "ieee80211",
+	"cap":       "ieee80211",
+	"veth":      "propVirtual",
+	"vrrp":      "propVirtual",
+	"vxlan":     "propVirtual",
+	"lte":       "wwanPP",
+	"ovpn-out":  "ppp",
+	"ovpn-in":   "ppp",
+	"l2tp-out":  "ppp",
+	"l2tp-in":   "ppp",
+	"sstp-out":  "ppp",
+	"sstp-in":   "ppp",
+	"pptp-out":  "ppp",
+	"pptp-in":   "ppp",
 	"gre":       "tunnel",
 	"gre6":      "tunnel",
 	"ipip":      "tunnel",
@@ -128,6 +199,16 @@ func addrKey(field string) func(Row) (string, bool) {
 	}
 }
 
+// staticOnly hides a value for dynamic records: they are not configuration.
+func staticOnly(get func(Row) (any, bool)) func(Row) (any, bool) {
+	return func(r Row) (any, bool) {
+		if d, _ := rosBool(r, "dynamic"); d {
+			return nil, false
+		}
+		return get(r)
+	}
+}
+
 func origin(r Row) (any, bool) {
 	if d, _ := rosBool(r, "dynamic"); d {
 		return "DYNAMIC", true
@@ -147,6 +228,28 @@ func (m *Model) addInterfaces() {
 	}
 	m.add(base+"/config/mtu", tIface, ifKeys, Uint32, uintField("mtu"), writable(setMTU))
 	m.add(base+"/state/mtu", tIface, ifKeys, Uint32, mtuValue("actual-mtu"))
+	// RouterOS counts only link-downs, and OpenConfig counts every change to or
+	// from UP. Every down follows an up, so changes = 2*downs, plus one for the
+	// up that is still in effect.
+	m.add(base+"/state/counters/interface-transitions", tIfaceTimes, ifKeys, Uint64, func(r Row) (any, bool) {
+		s, ok := r["link-downs"].(string)
+		if !ok {
+			return nil, false
+		}
+		downs, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			return nil, false
+		}
+		n := 2 * downs
+		if running, _ := rosBool(r, "running"); running && !disabled(r) {
+			n++
+		}
+		return n, true
+	})
+	m.add(base+"/state/last-change", tIfaceTimes, ifKeys, Uint64, func(r Row) (any, bool) {
+		n, ok := r["link-change"].(uint64)
+		return n, ok
+	})
 	m.add(base+"/state/admin-status", tIface, ifKeys, String, upDown(func(r Row) bool { return !disabled(r) }))
 	m.add(base+"/state/oper-status", tIface, ifKeys, String, upDown(func(r Row) bool {
 		running, _ := rosBool(r, "running")
@@ -199,8 +302,14 @@ func (m *Model) addInterfaces() {
 		keys := sub("address")
 		root := base + "/subinterfaces/subinterface[index]/" + v.proto + "/addresses/address[ip]"
 		for _, c := range []string{"config", "state"} {
-			m.add(root+"/"+c+"/ip", v.table, keys, String, addrPart("address", false))
-			m.add(root+"/"+c+"/prefix-length", v.table, keys, Uint32, addrPart("address", true))
+			get := func(prefixLen bool) func(Row) (any, bool) {
+				if c == "state" {
+					return addrPart("address", prefixLen)
+				}
+				return staticOnly(addrPart("address", prefixLen))
+			}
+			m.add(root+"/"+c+"/ip", v.table, keys, String, get(false))
+			m.add(root+"/"+c+"/prefix-length", v.table, keys, Uint32, get(true))
 		}
 	}
 	for _, v := range []struct {

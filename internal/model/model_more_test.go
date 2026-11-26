@@ -81,7 +81,7 @@ func fullFixture() *fakeDevice {
 		},
 		"routing/bgp/session": {
 			{".id": "*2800001", "established": "true", "local.address": "192.0.2.1", "local.as": "65001", "local.id": "192.0.2.1",
-				"name": "to-sw1-1", "prefix-count": "11", "remote.address": "192.0.2.45", "remote.as": "65001", "uptime": "6h56m27s520ms"},
+				"name": "to-sw1-1", "local.afi": "ip", "remote.afi": "ip", "prefix-count": "11", "remote.address": "192.0.2.45", "remote.as": "65001", "uptime": "6h56m27s520ms"},
 		},
 		"system/logging/action": {
 			{".id": "*0", "name": "memory", "target": "memory"},
@@ -451,5 +451,178 @@ func TestParseDurationUnits(t *testing.T) {
 		if d, err := parseDuration(in); err != nil || d != want {
 			t.Errorf("%s: %v %v", in, d, err)
 		}
+	}
+}
+
+// withRows replaces one resource of a fixture device.
+func withRows(d *fakeDevice, res string, rows ...Row) *fakeDevice {
+	d.data[res] = rows
+	return d
+}
+
+func TestLinkFlaps(t *testing.T) {
+	d := fullFixture()
+	withRows(d, "system/clock", Row{"date": "2026-11-26", "time": "20:00:00", "gmt-offset": "+02:00"})
+	withRows(d, "interface",
+		Row{".id": "*1", "name": "ether1", "type": "ether", "running": "true", "disabled": "false", "link-downs": "2",
+			"last-link-up-time": "2026-11-26 18:00:00", "last-link-down-time": "2026-11-26 17:00:00"},
+		Row{".id": "*2", "name": "ether2", "type": "ether", "running": "false", "disabled": "true", "link-downs": "1",
+			"last-link-down-time": "2026-11-26 17:30:00"},
+		Row{".id": "*3", "name": "ether3", "type": "ether", "running": "false", "disabled": "false", "link-downs": "0"},
+		Row{".id": "*4", "name": "bridge1", "type": "bridge", "running": "true", "disabled": "false"},
+	)
+	paths := []string{"/interfaces/interface/state/last-change", "/interfaces/interface/state/counters/interface-transitions"}
+	i := func(n, leaf string) string { return "/interfaces/interface[name=" + n + "]/state/" + leaf }
+	utc := func(h, m int) uint64 { return uint64(time.Date(2026, 11, 26, h, m, 0, 0, time.UTC).UnixNano()) }
+	got := get(t, d, pb.GetRequest_ALL, paths...)
+	expect(t, got, map[string]any{
+		i("ether1", "last-change"):                    utc(16, 0), // the later of up 18:00 and down 17:00, minus +02:00
+		i("ether2", "last-change"):                    utc(15, 30),
+		i("ether1", "counters/interface-transitions"): uint64(5), // 2 downs, the 2 ups before them, 1 up in effect
+		i("ether2", "counters/interface-transitions"): uint64(2), // a down and the up before it
+		i("ether3", "counters/interface-transitions"): uint64(0), // never up
+	})
+	absent(t, got, i("ether3", "last-change"), i("bridge1", "last-change"), i("bridge1", "counters/interface-transitions"))
+
+	// Without a clock the local times cannot be made absolute; the counter does not need it.
+	delete(d.data, "system/clock")
+	got = get(t, d, pb.GetRequest_ALL, paths...)
+	absent(t, got, i("ether1", "last-change"), i("ether2", "last-change"))
+	expect(t, got, map[string]any{i("ether1", "counters/interface-transitions"): uint64(5)})
+}
+
+func TestInterfaceTypes(t *testing.T) {
+	var rows []Row
+	want := map[string]any{}
+	for ros, iana := range map[string]string{
+		"ether": "ethernetCsmacd", "bridge": "bridge", "vlan": "l2vlan", "bond": "ieee8023adLag", "bonding": "ieee8023adLag",
+		"loopback": "softwareLoopback", "wifi": "ieee80211", "cap": "ieee80211", "veth": "propVirtual",
+		"wireguard": "tunnel", "ovpn-out": "ppp", "lte": "wwanPP", "vpls": "other", "traffic-gen": "other",
+	} {
+		rows = append(rows, Row{"name": "if-" + ros, "type": ros})
+		want["/interfaces/interface[name=if-"+ros+"]/state/type"] = iana
+	}
+	got := get(t, withRows(fullFixture(), "interface", rows...), pb.GetRequest_ALL, "/interfaces/interface/state/type")
+	expect(t, got, want)
+}
+
+func TestDynamicAddressIsStateOnly(t *testing.T) {
+	got := get(t, fullFixture(), pb.GetRequest_ALL, "/interfaces/interface/subinterfaces/subinterface/ipv4/addresses")
+	a := func(ifc, ip, leaf string) string {
+		return "/interfaces/interface[name=" + ifc + "]/subinterfaces/subinterface[index=0]/ipv4/addresses/address[ip=" + ip + "]/" + leaf
+	}
+	expect(t, got, map[string]any{
+		a("vlan10", "192.0.2.10", "config/ip"):             "192.0.2.10",
+		a("vlan10", "192.0.2.10", "config/prefix-length"):  uint64(24),
+		a("ether1", "198.51.100.1", "state/ip"):            "198.51.100.1",
+		a("ether1", "198.51.100.1", "state/prefix-length"): uint64(30),
+	})
+	absent(t, got, a("ether1", "198.51.100.1", "config/ip"), a("ether1", "198.51.100.1", "config/prefix-length"))
+	_, err := New().Get(context.Background(), fullFixture(), []*pb.Path{path("/interfaces/interface[name=ether1]/subinterfaces")}, pb.GetRequest_CONFIG)
+	if code(err) != codes.NotFound {
+		t.Errorf("a dynamic address is not configuration: %v", err)
+	}
+}
+
+func TestBGPAddressFamily(t *testing.T) {
+	sess := func(addr, local, remote string) Row {
+		r := Row{"established": "true", "local.address": "192.0.2.1", "local.as": "65001", "local.id": "192.0.2.1",
+			"name": "s-" + addr, "prefix-count": "7", "remote.address": addr, "remote.as": "65001", "uptime": "1h"}
+		if local != "-" {
+			r["local.afi"] = local
+		}
+		if remote != "-" {
+			r["remote.afi"] = remote
+		}
+		return r
+	}
+	d := withRows(fullFixture(), "routing/bgp/session",
+		sess("192.0.2.10", "ip", "ip"),
+		sess("2001:db8::10", "ipv6", "ipv6"),
+		sess("192.0.2.11", "ip,ipv6", "ip,ipv6"),
+		sess("192.0.2.12", "vpnv4", "vpnv4"),
+		sess("192.0.2.13", "-", "-"),
+		sess("192.0.2.14", "ip,ipv6", "ip"),
+		sess("192.0.2.15", "ip", "ipv6"),
+	)
+	got := get(t, d, pb.GetRequest_ALL, "/network-instances/network-instance[name=default]/protocols/protocol[identifier=BGP][name=BGP]/bgp/neighbors")
+	af := func(addr, fam, leaf string) string {
+		return "/network-instances/network-instance[name=default]/protocols/protocol[identifier=BGP][name=BGP]/bgp/neighbors/neighbor[neighbor-address=" +
+			addr + "]/afi-safis/afi-safi[afi-safi-name=" + fam + "]/state/" + leaf
+	}
+	expect(t, got, map[string]any{
+		af("192.0.2.10", "IPV4_UNICAST", "afi-safi-name"):       "IPV4_UNICAST",
+		af("192.0.2.10", "IPV4_UNICAST", "prefixes/received"):   uint64(7),
+		af("2001:db8::10", "IPV6_UNICAST", "afi-safi-name"):     "IPV6_UNICAST",
+		af("2001:db8::10", "IPV6_UNICAST", "prefixes/received"): uint64(7),
+		af("192.0.2.14", "IPV4_UNICAST", "afi-safi-name"):       "IPV4_UNICAST", // the common family is ip
+	})
+	for _, a := range []string{"192.0.2.11", "192.0.2.12", "192.0.2.13", "192.0.2.15"} {
+		for _, fam := range []string{"IPV4_UNICAST", "IPV6_UNICAST"} {
+			absent(t, got, af(a, fam, "afi-safi-name"), af(a, fam, "prefixes/received"))
+		}
+	}
+	absent(t, got, af("192.0.2.10", "IPV6_UNICAST", "afi-safi-name"))
+	// The neighbour itself is still listed.
+	expect(t, got, map[string]any{"/network-instances/network-instance[name=default]/protocols/protocol[identifier=BGP][name=BGP]/bgp/neighbors/neighbor[neighbor-address=192.0.2.11]/state/session-state": "ESTABLISHED"})
+}
+
+func TestCertificates(t *testing.T) {
+	d := withRows(fullFixture(), "certificate",
+		Row{".id": "*1", "name": "web", "common-name": "www.example.com", "subject-alt-name": "DNS:www.example.com,IP:192.0.2.5",
+			"issuer": "CN=Example CA", "invalid-before": "2026-11-01 00:00:00", "invalid-after": "2026-12-01 12:00:00",
+			"fingerprint": "00aa", "trusted": "true", "private-key": "true", "key-type": "rsa", "key-size": "2048", "authority": "false", "key-usage": "digital-signature,tls-server"},
+		Row{".id": "*2", "name": "old", "common-name": "old.example.com", "invalid-before": "2020-01-01 00:00:00",
+			"invalid-after": "2026-11-26 14:00:00", "trusted": "false", "private-key": "false", "key-type": "ec", "key-size": "secp384r1", "authority": "true"},
+		Row{".id": "*4", "name": "imported-ca", "authority": "false", "key-usage": "digital-signature,key-cert-sign,crl-sign"},
+		Row{".id": "*3", "name": "undated", "common-name": "x.example.com", "expired": "true"},
+	)
+	withRows(d, "system/clock", Row{"date": "2026-11-26", "time": "13:14:37", "gmt-offset": "+02:00"})
+	got := get(t, d, pb.GetRequest_ALL, "/certificates")
+	c := func(n, leaf string) string { return "/certificates/certificate[name=" + n + "]/state/" + leaf }
+	utc := func(y int, mo time.Month, d, h int) uint64 {
+		return uint64(time.Date(y, mo, d, h, 0, 0, 0, time.UTC).UnixNano())
+	}
+	// Model.Now is 2026-11-26T13:14:37Z.
+	expect(t, got, map[string]any{
+		c("web", "name"):              "web",
+		c("web", "common-name"):       "www.example.com",
+		c("web", "subject-alt-names"): []string{"DNS:www.example.com", "IP:192.0.2.5"},
+		c("web", "issuer"):            "CN=Example CA",
+		c("web", "not-before"):        utc(2026, 10, 31, 22),
+		c("web", "not-after"):         utc(2026, 12, 1, 10),
+		c("web", "days-remaining"):    int64(4), // 4 days 20h45m
+		c("web", "expired"):           false,
+		c("web", "trusted"):           true,
+		c("web", "private-key"):       true,
+		c("web", "key-size"):          "2048",
+		c("web", "ca"):                false,
+		c("old", "not-after"):         utc(2026, 11, 26, 12),
+		c("old", "days-remaining"):    int64(-1), // expired 1h14m ago
+		c("old", "expired"):           true,
+		c("old", "private-key"):       false,
+		c("old", "key-size"):          "secp384r1",
+		c("imported-ca", "ca"):        true,
+		c("old", "ca"):                true,
+		c("undated", "expired"):       true,
+	})
+	absent(t, got, c("web", "private-key-data"), c("undated", "not-after"), c("undated", "days-remaining"), c("old", "issuer"))
+	for k := range got {
+		if strings.Contains(k, "/certificates/") && !strings.Contains(k, "/state/") {
+			t.Errorf("only state leaves: %s", k)
+		}
+	}
+	if err := New().Set(context.Background(), d, nil, []SetOp{{path(c("web", "trusted")), bval(false)}}); code(err) != codes.InvalidArgument {
+		t.Errorf("certificates are read-only: %v", err)
+	}
+}
+
+func TestModulesIncludeCertificates(t *testing.T) {
+	found := false
+	for _, m := range Modules() {
+		found = found || m == CertificateModule
+	}
+	if !found || Organization(CertificateModule) == Organization("openconfig-system") {
+		t.Error("the certificate module must be listed with its own organization")
 	}
 }
