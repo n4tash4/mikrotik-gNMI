@@ -1,14 +1,12 @@
-// Package gnmisrv implements a small gNMI server that proxies a fixed set of
-// OpenConfig leaves to the RouterOS REST API of the device named in the
-// request's Prefix.Target. The caller's gNMI username and password are passed
-// to the device, so the device decides what the caller may do.
+// Package gnmisrv implements a gNMI server that answers from the RouterOS REST
+// API of the device named in each request's Prefix.Target. The caller's gNMI
+// username and password are passed to the device, so the device decides what
+// the caller may do. The OpenConfig mapping lives in package model.
 package gnmisrv
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -19,6 +17,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/n4tash4/mikrotik-gNMI/internal/model"
 	"github.com/n4tash4/mikrotik-gNMI/internal/routeros"
 )
 
@@ -27,16 +26,24 @@ const gnmiVersion = "0.10.0"
 type Server struct {
 	pb.UnimplementedGNMIServer
 	fleet *routeros.Fleet
+	model *model.Model
+	// MinSampleInterval is the shortest sample_interval a stream may ask for.
+	// Each sample is a set of REST calls to the device.
+	MinSampleInterval time.Duration
 }
 
-func New(f *routeros.Fleet) *Server { return &Server{fleet: f} }
+func New(f *routeros.Fleet) *Server {
+	return &Server{fleet: f, model: model.New(), MinSampleInterval: 5 * time.Second}
+}
 
 // Capabilities does not touch a device, so it needs no credentials.
 func (s *Server) Capabilities(context.Context, *pb.CapabilityRequest) (*pb.CapabilityResponse, error) {
+	var models []*pb.ModelData
+	for _, name := range model.Modules() {
+		models = append(models, &pb.ModelData{Name: name, Organization: "OpenConfig working group"})
+	}
 	return &pb.CapabilityResponse{
-		SupportedModels: []*pb.ModelData{
-			{Name: "openconfig-system", Organization: "OpenConfig working group"},
-		},
+		SupportedModels:    models,
 		SupportedEncodings: []pb.Encoding{pb.Encoding_JSON_IETF, pb.Encoding_JSON, pb.Encoding_PROTO},
 		GNMIVersion:        gnmiVersion,
 	}, nil
@@ -59,96 +66,82 @@ func (s *Server) client(ctx context.Context, prefix *pb.Path) (*routeros.Client,
 	return c, nil
 }
 
+func checkEncoding(e pb.Encoding) error {
+	switch e {
+	case pb.Encoding_JSON, pb.Encoding_JSON_IETF, pb.Encoding_PROTO:
+		return nil
+	}
+	return status.Errorf(codes.InvalidArgument, "encoding %s is not supported; use JSON, JSON_IETF or PROTO", e)
+}
+
 func (s *Server) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, error) {
+	if err := checkEncoding(req.GetEncoding()); err != nil {
+		return nil, err
+	}
 	ros, err := s.client(ctx, req.GetPrefix())
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().UnixNano()
-	resp := &pb.GetResponse{}
-	for _, full := range fullPaths(req.GetPrefix(), req.GetPath()) {
-		l, ok := lookup(full)
-		if !ok {
-			return nil, status.Errorf(codes.NotFound, "path %s is not supported", pathString(full))
-		}
-		val, err := read(ctx, ros, l)
-		if err != nil {
-			return nil, rosStatus(err)
-		}
-		tv, err := typed(val, req.GetEncoding())
+	paths := fullPaths(req.GetPrefix(), req.GetPath())
+	n, err := s.notification(ctx, ros, req.GetPrefix(), paths, req.GetType(), req.GetEncoding())
+	if err != nil {
+		return nil, err
+	}
+	return &pb.GetResponse{Notification: []*pb.Notification{n}}, nil
+}
+
+// notification reads paths from the device and packs the values.
+func (s *Server) notification(ctx context.Context, ros *routeros.Client, prefix *pb.Path, paths []*pb.Path, typ pb.GetRequest_DataType, enc pb.Encoding) (*pb.Notification, error) {
+	ups, err := s.model.Get(ctx, ros, paths, typ)
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	n := &pb.Notification{
+		Timestamp: time.Now().UnixNano(),
+		Prefix:    &pb.Path{Target: prefix.GetTarget(), Origin: prefix.GetOrigin()},
+	}
+	for _, u := range ups {
+		tv, err := u.TypedValue(enc)
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
-		resp.Notification = append(resp.Notification, &pb.Notification{
-			Timestamp: now,
-			Prefix:    req.GetPrefix(),
-			Update:    []*pb.Update{{Path: pathRelativeTo(req.GetPrefix(), full), Val: tv}},
-		})
+		n.Update = append(n.Update, &pb.Update{Path: u.Path, Val: tv})
 	}
-	return resp, nil
+	return n, nil
 }
 
-// Set validates every operation first, then applies them. RouterOS has no
-// transaction across REST calls, so a failure partway through is not rolled back.
+// Set validates every operation before it changes anything. RouterOS has no
+// transaction across REST calls, so a failure while applying is not rolled back.
 func (s *Server) Set(ctx context.Context, req *pb.SetRequest) (*pb.SetResponse, error) {
+	if len(req.GetDelete()) > 0 {
+		return nil, status.Error(codes.Unimplemented, "delete is not supported")
+	}
 	ros, err := s.client(ctx, req.GetPrefix())
 	if err != nil {
 		return nil, err
 	}
-	type op struct {
-		l   leaf
-		val string
-		res *pb.UpdateResult
-	}
-	var ops []op
-	add := func(p *pb.Path, tv *pb.TypedValue, kind pb.UpdateResult_Operation) error {
-		l, ok := lookup(fullPath(req.GetPrefix(), p))
-		if !ok {
-			return status.Errorf(codes.NotFound, "path %s is not supported", pathString(fullPath(req.GetPrefix(), p)))
-		}
-		if !l.writable {
-			return status.Errorf(codes.InvalidArgument, "path %s is read-only", l.ocPath)
-		}
-		v, err := scalar(tv)
-		if err != nil {
-			return status.Error(codes.InvalidArgument, err.Error())
-		}
-		ops = append(ops, op{l, v, &pb.UpdateResult{Path: p, Op: kind}})
-		return nil
-	}
-	if len(req.GetDelete()) > 0 {
-		return nil, status.Error(codes.Unimplemented, "delete is not supported")
-	}
-	for _, u := range req.GetReplace() {
-		if err := add(u.GetPath(), u.GetVal(), pb.UpdateResult_REPLACE); err != nil {
-			return nil, err
-		}
-	}
-	for _, u := range req.GetUpdate() {
-		if err := add(u.GetPath(), u.GetVal(), pb.UpdateResult_UPDATE); err != nil {
-			return nil, err
-		}
-	}
+	var ops []model.SetOp
 	resp := &pb.SetResponse{Prefix: req.GetPrefix(), Timestamp: time.Now().UnixNano()}
-	for _, o := range ops {
-		if err := ros.Set(ctx, o.l.resource, map[string]any{o.l.field: o.val}); err != nil {
-			return nil, rosStatus(err)
+	add := func(us []*pb.Update, kind pb.UpdateResult_Operation) {
+		for _, u := range us {
+			ops = append(ops, model.SetOp{Path: fullPath(req.GetPrefix(), u.GetPath()), Val: u.GetVal()})
+			resp.Response = append(resp.Response, &pb.UpdateResult{Path: u.GetPath(), Op: kind})
 		}
-		resp.Response = append(resp.Response, o.res)
+	}
+	add(req.GetReplace(), pb.UpdateResult_REPLACE)
+	add(req.GetUpdate(), pb.UpdateResult_UPDATE)
+	if err := s.model.Set(ctx, ros, ops); err != nil {
+		return nil, toStatus(err)
 	}
 	return resp, nil
 }
 
-func read(ctx context.Context, ros *routeros.Client, l leaf) (string, error) {
-	obj, err := ros.Get(ctx, l.resource)
-	if err != nil {
-		return "", err
+// toStatus leaves gRPC errors alone and maps device and network errors.
+func toStatus(err error) error {
+	if _, ok := status.FromError(err); ok {
+		return err
 	}
-	v, ok := obj[l.field]
-	if !ok {
-		return "", fmt.Errorf("routeros %s has no field %q", l.resource, l.field)
-	}
-	return fmt.Sprint(v), nil
+	return rosStatus(err)
 }
 
 // rosStatus maps a device or network error to a gRPC status.
@@ -174,61 +167,28 @@ func rosStatus(err error) error {
 		return status.Error(codes.PermissionDenied, err.Error())
 	case errors.As(err, &dns) && dns.IsNotFound:
 		return status.Error(codes.NotFound, "unknown target: "+err.Error())
+	case errors.Is(err, context.Canceled):
+		return status.Error(codes.Canceled, err.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		return status.Error(codes.DeadlineExceeded, err.Error())
 	}
 	return status.Error(codes.Unavailable, err.Error())
-}
-
-func typed(v string, enc pb.Encoding) (*pb.TypedValue, error) {
-	switch enc {
-	case pb.Encoding_JSON, pb.Encoding_JSON_IETF:
-		b, err := json.Marshal(v)
-		if err != nil {
-			return nil, err
-		}
-		if enc == pb.Encoding_JSON {
-			return &pb.TypedValue{Value: &pb.TypedValue_JsonVal{JsonVal: b}}, nil
-		}
-		return &pb.TypedValue{Value: &pb.TypedValue_JsonIetfVal{JsonIetfVal: b}}, nil
-	default:
-		return &pb.TypedValue{Value: &pb.TypedValue_StringVal{StringVal: v}}, nil
-	}
-}
-
-func scalar(tv *pb.TypedValue) (string, error) {
-	switch v := tv.GetValue().(type) {
-	case *pb.TypedValue_StringVal:
-		return v.StringVal, nil
-	case *pb.TypedValue_JsonVal:
-		return jsonString(v.JsonVal)
-	case *pb.TypedValue_JsonIetfVal:
-		return jsonString(v.JsonIetfVal)
-	default:
-		return "", fmt.Errorf("unsupported value type %T", v)
-	}
-}
-
-func jsonString(b []byte) (string, error) {
-	var s string
-	if err := json.Unmarshal(b, &s); err != nil {
-		return "", fmt.Errorf("value must be a JSON string: %w", err)
-	}
-	return s, nil
 }
 
 func fullPath(prefix, p *pb.Path) *pb.Path {
 	return &pb.Path{Elem: append(append([]*pb.PathElem{}, prefix.GetElem()...), p.GetElem()...)}
 }
 
+// fullPaths joins the prefix to each path. With no paths the prefix itself is the path.
 func fullPaths(prefix *pb.Path, ps []*pb.Path) []*pb.Path {
+	if len(ps) == 0 {
+		return []*pb.Path{fullPath(prefix, &pb.Path{})}
+	}
 	out := make([]*pb.Path, 0, len(ps))
 	for _, p := range ps {
 		out = append(out, fullPath(prefix, p))
 	}
 	return out
-}
-
-func pathRelativeTo(prefix, full *pb.Path) *pb.Path {
-	return &pb.Path{Elem: full.GetElem()[len(prefix.GetElem()):]}
 }
 
 func first(md metadata.MD, k string) string {

@@ -124,19 +124,47 @@ type Client struct {
 	http             *http.Client
 }
 
-// Get fetches a singleton resource such as "system/identity" as a JSON object.
-func (c *Client) Get(ctx context.Context, resource string) (map[string]any, error) {
-	var out map[string]any
-	if err := c.do(ctx, http.MethodGet, resource, nil, &out); err != nil {
+// Row is one RouterOS record. Values are strings, as the REST API returns them.
+type Row = map[string]any
+
+// Rows fetches a resource. A list resource ("interface") gives one Row per
+// record. A singleton ("system/identity") gives a single Row.
+func (c *Client) Rows(ctx context.Context, resource string) ([]Row, error) {
+	var raw any
+	if err := c.do(ctx, http.MethodGet, resource, nil, &raw); err != nil {
 		return nil, err
 	}
-	return out, nil
+	switch v := raw.(type) {
+	case []any:
+		rows := make([]Row, 0, len(v))
+		for _, e := range v {
+			if r, ok := e.(map[string]any); ok {
+				rows = append(rows, r)
+			}
+		}
+		return rows, nil
+	case map[string]any:
+		return []Row{v}, nil
+	}
+	return nil, fmt.Errorf("routeros GET %s: unexpected JSON %T", resource, raw)
 }
 
-// Set updates fields on a singleton resource. RouterOS REST has no PATCH for
-// singletons (PATCH needs an item id), so this calls POST <resource>/set.
-func (c *Client) Set(ctx context.Context, resource string, fields map[string]any) error {
+// SetSingleton updates fields on a singleton resource. RouterOS REST has no
+// PATCH for singletons (PATCH needs an item id), so this calls POST <resource>/set.
+func (c *Client) SetSingleton(ctx context.Context, resource string, fields map[string]any) error {
 	return c.do(ctx, http.MethodPost, strings.TrimRight(resource, "/")+"/set", fields, nil)
+}
+
+// A RouterOS record id is "*" and hex digits. RouterOS refuses the "*" when it
+// is percent-encoded, so the id goes into the URL as it is, after this check.
+var recordID = regexp.MustCompile(`^\*[0-9A-Fa-f]+$`)
+
+// PatchItem updates fields on one record of a list resource, by its .id.
+func (c *Client) PatchItem(ctx context.Context, resource, id string, fields map[string]any) error {
+	if !recordID.MatchString(id) {
+		return fmt.Errorf("routeros: %q is not a record id", id)
+	}
+	return c.do(ctx, http.MethodPatch, strings.TrimRight(resource, "/")+"/"+id, fields, nil)
 }
 
 func (c *Client) do(ctx context.Context, method, resource string, body, out any) error {

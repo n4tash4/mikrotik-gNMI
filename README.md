@@ -2,14 +2,45 @@
 
 A gNMI server for RouterOS. One agent runs in a [RouterOS container](https://help.mikrotik.com/docs/display/ROS/Container) and answers for many devices. It serves gNMI over TLS and translates each request into calls to the REST API of the device the request names.
 
-This is a learning skeleton. It exposes one OpenConfig leaf, so you can see Capabilities, Get and Set work end to end before you add models.
+It covers the parts of OpenConfig that map directly onto RouterOS. Anything that needs a complicated translation between the two (VLANs, bridges, routing, firewall) is left out for now.
 
-| gNMI path | RouterOS REST | Access |
+## What it exposes
+
+| OpenConfig path | RouterOS REST | Writable leaves |
 |---|---|---|
-| `/system/config/hostname` | `system/identity` field `name` | read, write |
-| `/system/state/hostname` | `system/identity` field `name` | read |
+| `/system/config`, `/system/state` (hostname, software-version, boot-time, current-datetime) | `system/identity`, `system/resource`, `system/clock` | `hostname` |
+| `/system/clock` (timezone-name) | `system/clock` | `timezone-name` |
+| `/system/memory/state/physical`, `/system/cpus/cpu[index=ALL]/state/total/instant` | `system/resource` | |
+| `/system/ntp` (enabled, servers) | `system/ntp/client` | `enabled` |
+| `/system/dns/servers` | `ip/dns` (static and dynamic servers) | |
+| `/system/aaa/authentication/users/user` (username, role) | `user` (role is the RouterOS group) | |
+| `/components/component[name=chassis]` (description, mfg-name, part-no, serial-no, software-version) | `system/resource`, `system/routerboard` | |
+| `/interfaces/interface` (name, type, description, enabled, mtu, admin-status, oper-status, counters) | `interface` | `description`, `enabled`, `mtu` |
+| `/interfaces/interface/ethernet/state/mac-address` | `interface`, ethernet only | |
+| `.../subinterfaces/subinterface[index=0]/ipv4/addresses`, `ipv6/addresses` | `ip/address`, `ipv6/address` | |
+| `.../subinterfaces/subinterface[index=0]/ipv4/neighbors`, `ipv6/neighbors` | `ip/arp`, `ipv6/neighbor` | |
 
-Supported RPCs: Capabilities, Get, Set (update and replace). Subscribe and Set delete return `Unimplemented`. A Set with several operations validates all of them first, then applies them in order. RouterOS has no cross-request transaction, so a failure partway through is not rolled back.
+Supported RPCs:
+
+- **Capabilities**, which needs no credentials.
+- **Get**, with any path in the table, a parent container, or `/` for everything. List keys filter (`interface[name=ether1]`), and a missing key or `*` selects every entry. `type` CONFIG or STATE limits the result to `config` or `state` leaves.
+- **Set**, with update and replace on the writable leaves. Every operation is checked before anything is written, and writes to the same RouterOS record go out as one call. RouterOS has no transaction across calls, so a failure while writing is not rolled back. Delete returns `Unimplemented`.
+- **Subscribe**, in ONCE, POLL and STREAM mode. STREAM supports SAMPLE (and TARGET_DEFINED, which samples). ON_CHANGE is refused, because the REST API cannot push changes. Each sample is a set of REST calls, so `sample_interval` must be at least 5 seconds. The default is 10 seconds.
+
+Encodings: JSON_IETF, JSON and PROTO. JSON_IETF follows RFC 7951: 64-bit counters are strings, and identities carry their module (`"iana-if-type:ethernetCsmacd"`).
+
+### How values are mapped
+
+- RouterOS has no subinterfaces in the OpenConfig sense. Every address and neighbour is reported on `subinterface[index=0]` of the interface it is configured on, including VLAN interfaces.
+- `type` maps the RouterOS interface type to an `iana-if-type` identity (`ether` is `ethernetCsmacd`, `vlan` is `l2vlan`, `wifi` is `ieee80211`). Unknown types are `other`.
+- `oper-status` is `UP` when the interface is running and not disabled. `admin-status` follows `disabled`.
+- `config/mtu` is the configured MTU. `state/mtu` is `actual-mtu`.
+- RouterOS leaves a counter out of the REST reply when it is zero. Those counters read as 0.
+- `boot-time` is the agent's clock minus the device's uptime, rounded to a second.
+- `/system/cpus/cpu[index=ALL]` is the average load. RouterOS REST does not report per-core load.
+- An address learned dynamically appears under `config` as well as `state`, because RouterOS lists both kinds in one table.
+
+To expose another leaf, add it in `internal/model`. Each leaf names its REST resource, how its list keys come from a record, how its value is read, and, for a writable leaf, which RouterOS fields a new value sets.
 
 ## How a request is handled
 
@@ -82,12 +113,12 @@ RouterOS exports a private key only when you give a passphrase, and then encrypt
 | Path | Purpose |
 |---|---|
 | `cmd/gnmi-agent` | `main`: reads env, loads the TLS key pair, starts the server. |
-| `internal/gnmisrv` | gNMI service, credential pass-through, the table of exposed leaves (`paths.go`). |
+| `internal/gnmisrv` | gNMI service, Subscribe, credential pass-through, error mapping. |
+| `internal/model` | The OpenConfig to RouterOS mapping, path matching, value conversion and Set planning. |
 | `internal/routeros` | Target resolution, allow list, and the REST client. |
 | `internal/tlsreload` | Serves the newest certificate pair and reloads it without a restart. |
 | `rsc/` | Example RouterOS deploy script. |
 
-To expose another leaf, add a row to `leaves` in `internal/gnmisrv/paths.go`.
 
 ## Build and test
 
@@ -105,8 +136,14 @@ With [gnmic](https://gnmic.openconfig.net):
 
 ```sh
 gnmic -a gnmi.example.com:9339 -u alice -p '<password>' get --target switch1 --path /system/config/hostname
+gnmic -a gnmi.example.com:9339 -u alice -p '<password>' get --target switch1 \
+    --path '/interfaces/interface[name=ether1]/state/counters' --format flat
 gnmic -a gnmi.example.com:9339 -u alice -p '<password>' set --target switch1 \
-    --update-path /system/config/hostname --update-value new-name
+    --update-path '/interfaces/interface[name=ether2]/config/description' --update-value spare \
+    --update-path '/interfaces/interface[name=ether2]/config/enabled' --update-value false
+gnmic -a gnmi.example.com:9339 -u alice -p '<password>' subscribe --target switch1 \
+    --mode stream --stream-mode sample --sample-interval 10s \
+    --path '/interfaces/interface/state/counters/in-octets'
 ```
 
 `alice` is a RouterOS user on `switch1`. The same name and password must work on each device you target.
